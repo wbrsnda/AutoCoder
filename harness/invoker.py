@@ -174,6 +174,11 @@ class ToolInvoker:
                     await asyncio.sleep(0.2 * (attempt + 1))
                     continue
 
+                # ★ Python import 验证：写入 .py 文件后自动检查 import 路径
+                verify_note = self._verify_python_imports(tool_name, args, result_str)
+                if verify_note:
+                    result_str = f"{result_str}\n\n[IMPORT CHECK] {verify_note}"
+
                 span.finish(
                     SpanStatus.OK if attempt == 0 else SpanStatus.RETRIED,
                     result=result_str,
@@ -371,3 +376,119 @@ class ToolInvoker:
             "access denied",
         ]
         return not any(k in low for k in non_retry)
+
+    def _verify_python_imports(
+        self,
+        tool_name: str,
+        args: dict,
+        tool_result: str,
+    ) -> str:
+        """
+        写入 .py 文件后做轻量 import 验证。
+        不阻塞执行，只返回诊断提示追加到工具输出中。
+
+        检查项：
+        1. ast.parse 语法检查
+        2. from-import 路径与目录名的连字符/下划线不匹配
+        """
+        if tool_name not in ("mcp_write_file", "mcp_write_files"):
+            return ""
+
+        # 收集所有被写入的 .py 文件
+        py_files = []
+        if tool_name == "mcp_write_file":
+            fp = args.get("file_path", "")
+            if fp.endswith(".py"):
+                py_files.append(fp)
+        else:  # mcp_write_files
+            for entry in args.get("files", []):
+                fp = entry.get("file_path", "")
+                if fp.endswith(".py"):
+                    py_files.append(entry)
+
+        if not py_files:
+            return ""
+
+        import ast as _ast
+        import os as _os
+
+        workspace = _os.environ.get("AUTOCODER_WORKSPACE", ".")
+        notes = []
+
+        for entry in py_files:
+            if isinstance(entry, dict):
+                fp = entry.get("file_path", "")
+                content = entry.get("content", "")
+            else:
+                fp = entry
+                content = ""
+
+            if not fp:
+                continue
+
+            # 1. 语法检查
+            if content:
+                try:
+                    _ast.parse(content)
+                except SyntaxError as e:
+                    notes.append(f"{fp}: SyntaxError: {e}")
+
+            # 2. import 路径 vs 目录名检查
+            #    读取实际文件内容（可能比 args 中的 content 更新）
+            full_path = _os.path.join(workspace, fp)
+            try:
+                with open(full_path, encoding="utf-8") as f:
+                    file_content = f.read()
+            except Exception:
+                file_content = content
+
+            if file_content:
+                try:
+                    tree = _ast.parse(file_content)
+                except SyntaxError:
+                    continue  # already reported above
+
+                for node in _ast.walk(tree):
+                    if isinstance(node, _ast.ImportFrom) and node.module:
+                        mod = node.module
+                        parts = mod.split(".")
+                        root = parts[0]  # e.g., "knowbase_agent"
+
+                        # 检测1：import 路径本身含连字符 → 百分百炸
+                        if "-" in root:
+                            notes.append(
+                                f"{fp}: import '{mod}' uses hyphens — "
+                                f"Python cannot import hyphens. Rename to "
+                                f"'{root.replace('-', '_')}'"
+                            )
+                            break
+
+                        # 检测2：目录名用连字符但 import 用下划线 → 路径不匹配
+                        #    例如: import knowbase_agent → 但目录是 knowbase-agent/
+                        alt_root = root.replace("_", "-")
+                        if alt_root != root and _os.path.isdir(
+                            _os.path.join(workspace, alt_root)
+                        ):
+                            notes.append(
+                                f"{fp}: import '{mod}' uses underscore but "
+                                f"directory '{alt_root}/' exists — rename "
+                                f"directory to '{root}/' or change import to "
+                                f"'{alt_root}.{'.'.join(parts[1:])}'"
+                            )
+                            break
+
+                        # 检测3：目录名用下划线但 import 用连字符
+                        alt_root2 = root.replace("-", "_")
+                        if alt_root2 != root and _os.path.isdir(
+                            _os.path.join(workspace, alt_root2)
+                        ):
+                            notes.append(
+                                f"{fp}: import '{mod}' uses hyphen but "
+                                f"directory '{alt_root2}/' exists — change import to "
+                                f"'{alt_root2}.{'.'.join(parts[1:])}'"
+                            )
+                            break
+
+        if notes:
+            return "⚠️  " + " | ".join(notes[:3])  # 最多 3 条
+        return ""

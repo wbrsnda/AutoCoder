@@ -280,6 +280,15 @@ class PlannerGuard:
         text = delegation.strip()
         low = text.lower()
 
+        # ⛔ MULTI-TOOL GUARD: 如果 delegation 包含 2+ 个不同的 MCP 工具名，
+        #    这是多阶段计划（如 Scaffold Phase 1-4），PlannerGuard 不能处理。
+        #    必须返回 None 让 Coder LLM 按正确顺序执行所有阶段。
+        #    否则 PlannerGuard 只会提取第一个匹配的工具（按搜索顺序是 mcp_list_dir）
+        #    导致创建/写入被跳过、只执行验证 → "Directory not found" 死循环。
+        mcp_tools = set(re.findall(r'mcp_\w+', text))
+        if len(mcp_tools) >= 2:
+            return None
+
         # mcp_list_dir
         if "mcp_list_dir" in low:
             directory = self._extract_kwarg(text, ["directory", "dir", "path"]) or "."
@@ -377,6 +386,11 @@ class PlannerGuard:
 
         # mcp_write_file / mcp_append_file — extract file_path from delegation text
         if "mcp_write_file" in low or "mcp_append_file" in low:
+            # ⛔ STRUCTURAL GUARD: 检测树形图/目录结构描述 — PlannerGuard 不能处理这类指令
+            #   必须放行给 Coder LLM，否则会把目录树文本当成文件内容写入
+            if _is_structural_instruction(text):
+                return None
+
             tool = "mcp_write_file" if "mcp_write_file" in low else "mcp_append_file"
             fp = self._extract_write_target(text)
             content = self._extract_code_block(text)
@@ -480,9 +494,29 @@ class PlannerGuard:
         if self.WRITE_TOOL_RE.search(raw) or "```" in raw:
             return raw
 
-        # 其他普通 delegation 只取第一条指令，避免模型多写解释
+        # ── 智能保留详细指令 ──
+        # 之前的逻辑（lines[0]）会导致 Architect 的多行详细规格被截断：
+        #   "Please update two files:\n1. **`x.py`**: do A\n2. **`y.py`**: do B"
+        #   → 变成 "Please update two files:" (Coder 只能瞎猜)
+        #
+        # 新逻辑：检测到详细指令特征时完整保留（上限 2000 chars），
+        #   只有真正单行的简短 delegation 才保持原样。
         lines = [l.strip() for l in raw.splitlines() if l.strip()]
-        return lines[0] if lines else raw
+        if len(lines) <= 1:
+            return lines[0] if lines else raw
+
+        has_detail = (
+            bool(re.search(r'^\d+[\.\)、]\s', raw, re.MULTILINE)) or  # 1. 2. 3.
+            bool(re.search(r'\*\*`[^`]+`\*\*', raw)) or                # **`file.py`**
+            bool(re.search(r'`[^`]+\.[a-z]{1,6}`', raw)) or           # `file.ext`
+            len(raw) > 300                                              # 长内容 → 有料
+        )
+
+        if has_detail:
+            return raw[:2000]  # 保留完整指令，上限防膨胀
+
+        # 短内容且无结构化标记 → 大概率是解释 → 只取首行
+        return lines[0]
 
     def _known_files_from_dir_listings(self) -> List[str]:
         """
@@ -521,3 +555,46 @@ class PlannerGuard:
         if len(matches) == 1:
             return matches[0]
         return None
+
+
+# ── Module-level helper ──────────────────────────────────────────
+
+# 树形图 / 目录结构描述字符
+_TREE_CHARS_RE = re.compile(r"[├└│─┌┐┘└├┬┴┼╔╚║═]")
+
+
+def _is_structural_instruction(text: str) -> bool:
+    """
+    检测 delegation 是否是一个「目录结构/项目脚手架」指令，
+    而非对单个文件的内容写入指令。
+
+    触发条件（任一满足即返回 True）：
+    1. 包含树形图字符 (├──, └──, │ 等)
+    2. 包含 structural 关键词 (directory structure, placeholder files 等)
+    3. 包含 3+ 个不同路径前缀的文件名 (表明是多文件项目结构)
+    """
+    if _TREE_CHARS_RE.search(text):
+        return True
+
+    low = text.lower()
+    structural_keywords = [
+        "directory structure", "placeholder file", "empty file",
+        "create the following", "project structure", "scaffold",
+        "创建目录结构", "占位文件", "目录结构", "项目结构",
+    ]
+    if any(kw in low for kw in structural_keywords):
+        return True
+
+    # 检测 3+ 个文件路径，且它们有不同父目录 → 表明是多文件结构操作
+    paths = re.findall(
+        r"(?:knowbase-agent|frontend|backend|knowledge|data|src|tests?|docs?|scripts?|config|api|core|models?)"
+        r"[/\\\\][A-Za-z0-9_./\\\\-]+\.[a-zA-Z0-9]+",
+        text,
+    )
+    if len(paths) >= 3:
+        # 用前两级路径 (e.g., "project/backend", "project/frontend") 判断不同父目录
+        prefixes = set("/".join(p.split("/")[:2]) for p in paths)
+        if len(prefixes) >= 2:
+            return True
+
+    return False

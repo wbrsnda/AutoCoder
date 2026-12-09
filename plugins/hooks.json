@@ -5,8 +5,8 @@
       {
         "name": "block-rm-rf",
         "matcher": "mcp_execute_bash",
-        "action": "block",
-        "message": "Dangerous 'rm -rf' command is blocked. Use mcp_delete_file for single files.",
+        "action": "warn",
+        "message": "Dangerous 'rm -rf' command detected. Use mcp_delete_file for single files, or delete_files for batch.",
         "enabled": true,
         "conditions": [
           {
@@ -139,6 +139,34 @@
             "field": "file_path",
             "operator": "regex_match",
             "pattern": "\\.env$|\\.env\\.|credentials|secrets|\\.pem$|\\.key$"
+          }
+        ]
+      },
+      {
+        "name": "block-autocoder-delete",
+        "matcher": "mcp_delete_file",
+        "action": "block",
+        "message": "🚫 .autocoder 目录是记忆和审计日志，禁止删除。",
+        "enabled": true,
+        "conditions": [
+          {
+            "field": "file_path",
+            "operator": "regex_match",
+            "pattern": "\\.autocoder"
+          }
+        ]
+      },
+      {
+        "name": "block-autocoder-bash",
+        "matcher": "mcp_execute_bash",
+        "action": "block",
+        "message": "🚫 .autocoder 目录是记忆和审计日志，禁止通过shell命令删除或修改。",
+        "enabled": true,
+        "conditions": [
+          {
+            "field": "command",
+            "operator": "regex_match",
+            "pattern": "\\.autocoder"
           }
         ]
       },

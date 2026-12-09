@@ -442,6 +442,44 @@ def build_graph(
             turn_ctx.phase = TurnPhase.DELEGATION
 
         if "AWAITING USER INPUT" in content and not delegation:
+            # ★ 验证守卫：如果 Coder 刚修改了文件但 Architect 没验证，
+            #    阻止过早结束，注入强制验证提示。
+            #    检测两类未验证文件：
+            #    1. stale: 曾被读过但之后被修改（modified_at > read_at）
+            #    2. changed_unread: 从未被读过但被修改（Coder 写入后未审查）
+            stale_count = sum(
+                1 for f in file_tracker._files.values() if f.is_stale
+            )
+            changed_unread = sum(
+                1 for f in file_tracker._files.values()
+                if not f.was_read and f.modified_at is not None
+            )
+            total_unverified = stale_count + changed_unread
+            if has_coder_report and total_unverified > 0:
+                stale_files = [
+                    p for p, f in file_tracker._files.items()
+                    if f.is_stale or (not f.was_read and f.modified_at is not None)
+                ][:5]
+                verify_msg = (
+                    f"[System]: ⚠️ {total_unverified} file(s) modified by Coder "
+                    f"but NOT verified: {', '.join(stale_files[:3])}. "
+                    f"You MUST read and verify before declaring success. "
+                    f"DO NOT end — delegate mcp_read_file now."
+                )
+                print(f"🛡️  [VerifyGuard] Blocked premature AWAITING ({total_unverified} unverified)")
+                return {
+                    "messages": remove_updates + [
+                        res,
+                        HumanMessage(content=verify_msg, name="SystemRuntime"),
+                    ],
+                    "current_role": ROLE_ARCHITECT,
+                    "delegation": "",
+                    "tool_call_count": 0,
+                    "budget_exhausted": False,
+                    "latest_tool_results": [],
+                    "guard_retries": 0,
+                }
+
             turn_ctx.complete(content)
             print(f"📊 {turn_ctx.to_event()}")
             print(token_tracker.format_audit_panel())
