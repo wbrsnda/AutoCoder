@@ -63,10 +63,14 @@ class AutoCoderApp:
         options: Options,
         console: Console,
         caps: TerminalCapabilities,
+        policy_guard=None,
+        approval_callback=None,
     ) -> None:
         self.options = options
         self.console = console
         self.caps = caps
+        self.policy_guard = policy_guard
+        self.approval_callback = approval_callback
 
         self.engine: Any = None
         self.workspace: Optional[Path] = None
@@ -97,6 +101,8 @@ class AutoCoderApp:
             sandbox=self.options.sandbox or os.getenv("AUTOCODER_SANDBOX", "workspace_write"),
             verbose=(not self.options.is_headless) or self.options.verbose,
             max_tool_calls=self.options.max_tool_calls or 15,
+            policy_guard=self.policy_guard,
+            approval_callback=self.approval_callback,
         )
         await self.engine.start()
         self._restore_session()
@@ -330,6 +336,8 @@ class AutoCoderApp:
             sandbox=self.options.sandbox or os.getenv("AUTOCODER_SANDBOX", "workspace_write"),
             verbose=(not self.options.is_headless) or self.options.verbose,
             max_tool_calls=self.options.max_tool_calls or 15,
+            policy_guard=self.policy_guard,
+            approval_callback=self.approval_callback,
         )
         await self.engine.start()
         self.thread_id = "turn-" + uuid.uuid4().hex[:10]

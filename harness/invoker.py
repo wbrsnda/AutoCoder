@@ -50,9 +50,15 @@ class ToolInvoker:
         default_timeout: float = 90.0,
         max_retries: int = 1,
         read_summarizer: Optional[Callable[[str, str], str]] = None,
+        policy_guard=None,
+        approval_callback=None,
     ):
         self.tool_map = tool_map
         self.policy = permission_policy
+        # 可选：声明式 Policy 门禁（ALLOW/DENY/CONFIRM）。
+        # CONFIRM 时由 PolicyEngine 内部 await approval_callback 得到用户决定。
+        self.policy_guard = policy_guard
+        self.approval_callback = approval_callback
         self.hook_engine = hook_engine
         self.file_tracker = file_tracker
         self.audit = audit_logger
@@ -94,6 +100,16 @@ class ToolInvoker:
         allowed, deny_reason = self.policy.check(tool_name, perm)
         if not allowed:
             return self._fail(span, args, f"Error: {deny_reason}", blocked=True)
+
+        # Policy 门禁（在 Hook 之前；CONFIRM 会等待用户决定）
+        if self.policy_guard is not None:
+            decision = await self.policy_guard.check(tool_name, args)
+            if not decision.allowed:
+                return self._fail(
+                    span, args,
+                    f"Error: 安全策略拦截：{decision.reason}",
+                    blocked=True,
+                )
 
         # 已读文件复用摘要
         if tool_name == "mcp_read_file" and self.file_tracker:

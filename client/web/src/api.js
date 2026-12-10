@@ -28,6 +28,8 @@ export const api = {
   sendMessage: (id, content) =>
     req(`/sessions/${id}/messages`, { method: 'POST', body: JSON.stringify({ content }) }),
   interrupt: (id) => req(`/sessions/${id}/interrupt`, { method: 'POST' }),
+  confirm: (id, key, allow) =>
+    req(`/sessions/${id}/confirm`, { method: 'POST', body: JSON.stringify({ key, allow }) }),
   renameSession: (id, title) =>
     req(`/sessions/${id}/title`, { method: 'POST', body: JSON.stringify({ content: title }) }),
   state: (sid) => req(sid ? `/state?sid=${sid}` : '/state'),

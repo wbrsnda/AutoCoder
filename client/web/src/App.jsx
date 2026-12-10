@@ -22,6 +22,7 @@ export default function App() {
   const [running, setRunning] = useState(false)
   const [input, setInput] = useState('')
   const [error, setError] = useState('')
+  const [permission, setPermission] = useState(null)
   const [ready, setReady] = useState(false)
   const closeRef = useRef(null)
   const inputRef = useRef(null)
@@ -84,6 +85,12 @@ export default function App() {
         setNodes((prev) => [...prev, {
           kind: 'msg', key: nid(), role: 'system', content: `🧠 ${p.message}`, ts: data.ts,
         }])
+        break
+      case 'permission_request':
+        setPermission({
+          key: p.key, tool_name: p.tool_name, args: p.args,
+          reason: p.reason || '', rule: p.rule || '',
+        })
         break
       case 'turn_completed':
         setRunning(false)
@@ -196,6 +203,17 @@ export default function App() {
     }
   }
 
+  const resolvePermission = async (allow) => {
+    if (!permission) return
+    const key = permission.key
+    setPermission(null)
+    try {
+      await api.confirm(sid, key, allow)
+    } catch {
+      /* ignore */
+    }
+  }
+
   const current = sessions.find((s) => s.id === sid)
 
   return (
@@ -292,6 +310,47 @@ export default function App() {
 
       {/* ── 右侧状态栏 ── */}
       <StatusPanel snapshot={snapshot} sid={sid} />
+
+      {/* ── 审批确认弹窗 ── */}
+      {permission && (
+        <div style={{
+          position: 'fixed', inset: 0, background: 'rgba(0,0,0,.55)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100,
+        }}>
+          <div style={{
+            width: 460, maxWidth: '92vw', background: 'var(--panel)',
+            border: '1px solid var(--border)', borderRadius: 14, padding: 22,
+          }}>
+            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 10 }}>
+              ⚠️ 需要你的确认
+            </div>
+            <div style={{ color: 'var(--text-dim)', fontSize: 13, marginBottom: 10 }}>
+              {permission.reason || '该操作需要授权'}
+            </div>
+            <div style={{
+              fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--warn)',
+              marginBottom: 8,
+            }}>
+              {permission.tool_name}
+            </div>
+            <pre style={{
+              background: 'var(--bg)', border: '1px solid var(--border-soft)',
+              borderRadius: 8, padding: 10, fontSize: 11.5, maxHeight: 200,
+              overflow: 'auto', color: 'var(--text-dim)', margin: '0 0 16px',
+            }}>
+              {JSON.stringify(permission.args, null, 2)}
+            </pre>
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end' }}>
+              <button className="btn-send btn-stop" onClick={() => resolvePermission(false)}>
+                拒绝
+              </button>
+              <button className="btn-send" onClick={() => resolvePermission(true)}>
+                允许
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

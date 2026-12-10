@@ -91,7 +91,11 @@ class CliAgentEngine:
         verbose: bool = False,
         max_tool_calls: int = 15,
         consolidate_every: int = 3,
+        policy_guard=None,
+        approval_callback=None,
     ) -> None:
+        self.policy_guard = policy_guard
+        self.approval_callback = approval_callback
         self.workspace = Path(workspace_dir) if workspace_dir else Config.WORKSPACE_DIR
         self.sandbox = sandbox or os.getenv("AUTOCODER_SANDBOX", "workspace_write")
         self.verbose = verbose
@@ -212,6 +216,8 @@ class CliAgentEngine:
             token_tracker=self.token_tracker,
             audit_logger=audit_logger,
             permission_policy=permission_policy,
+            policy_guard=self.policy_guard,
+            approval_callback=self.approval_callback,
         )
 
         self._event_bus = EventBus(handler=self._on_lifecycle_event)

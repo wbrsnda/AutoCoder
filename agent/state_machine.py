@@ -218,6 +218,8 @@ def build_graph(
     permission_policy: PermissionPolicy = None,
     event_sink=None,
     verbose: bool = True,
+    policy_guard=None,
+    approval_callback=None,
 ):
     if hook_engine is None:
         hook_engine = HookEngine()
@@ -281,6 +283,8 @@ def build_graph(
         default_timeout=90.0,
         max_retries=1,
         read_summarizer=_read_summarizer,
+        policy_guard=policy_guard,
+        approval_callback=approval_callback,
     )
     gateway = ContextGateway(all_tools)
     planner_guard = PlannerGuard(

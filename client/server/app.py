@@ -37,6 +37,19 @@ from autocoder.cli.args import Options
 from autocoder.cli.console import Console, detect_capabilities
 from autocoder.cli.events import CliEvent
 from autocoder.store.trace import TraceStore
+from autocoder.core.policy import PolicyEngine, PolicyRule, Decision
+
+
+# 需要用户确认的规则（Phase 2 审批门禁）
+APPROVAL_RULES = [
+    PolicyRule(name="confirm-delete", level=Decision.CONFIRM,
+               tool="mcp_delete_file", message="删除文件前需确认"),
+    PolicyRule(name="confirm-dangerous-bash", level=Decision.CONFIRM,
+               tool="mcp_execute_bash",
+               conditions=[{"field": "command", "operator": "regex_match",
+                            "pattern": r"rm\s+-rf|mkfs|format\s+[A-Za-z]:|dd\s+if="}],
+               message="检测到危险命令，需确认"),
+]
 
 
 def _ev_dict(ev) -> dict:
@@ -72,6 +85,8 @@ class WebSession:
     task: Optional[asyncio.Task] = None
     started: bool = False
     trace_store: Optional[TraceStore] = None
+    pending_approvals: dict = field(default_factory=dict)
+    policy_engine: Optional[PolicyEngine] = None
 
     async def ensure_started(self) -> AutoCoderApp:
         if self.started and self.app is not None:
@@ -79,7 +94,11 @@ class WebSession:
         # mode=headless：让引擎内部 print 静音（verbose=False），事件走 SSE
         opts = Options(mode="headless", session_id=self.id)
         caps = detect_capabilities(no_color=True, ascii_only=True)
-        app = AutoCoderApp(opts, Console(caps), caps)
+        self.policy_engine = PolicyEngine(APPROVAL_RULES,
+                                          approval_callback=self._approval_cb)
+        app = AutoCoderApp(opts, Console(caps), caps,
+                           policy_guard=self.policy_engine,
+                           approval_callback=self._approval_cb)
         await app.start()
         self.app = app
         try:
@@ -104,6 +123,24 @@ class WebSession:
         self.history.append(_ev_dict(event))
         for q in list(self.subscribers):
             q.put_nowait(event)
+
+    async def _approval_cb(self, req) -> bool:
+        """CONFIRM 规则的审批回调：发 permission_request 事件并等待前端决定。"""
+        import json as _json
+        key = f"{req.tool_name}:{_json.dumps(req.args, sort_keys=True, default=str)}"
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self.pending_approvals[key] = fut
+        self.publish(CliEvent.of(
+            "permission_request", "", key=key, tool_name=req.tool_name,
+            args=req.args, reason=req.reason, rule=req.rule,
+        ))
+        try:
+            return bool(await asyncio.wait_for(fut, timeout=120))
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self.pending_approvals.pop(key, None)
 
     def to_meta(self) -> dict:
         return {
@@ -259,6 +296,19 @@ async def send_message(sid: str, payload: dict):
         return JSONResponse({"error": "当前 turn 进行中，请等待或中断"}, status_code=409)
 
     ws.task = asyncio.create_task(_run_turn(ws, content))
+    return {"ok": True}
+
+
+@app.post("/api/sessions/{sid}/confirm")
+async def confirm(sid: str, payload: dict):
+    ws = _get(sid)
+    if ws is None:
+        return JSONResponse({"error": "会话不存在"}, status_code=404)
+    payload = payload or {}
+    key = payload.get("key", "")
+    fut = ws.pending_approvals.get(key)
+    if fut is not None and not fut.done():
+        fut.set_result(bool(payload.get("allow")))
     return {"ok": True}
 
 
