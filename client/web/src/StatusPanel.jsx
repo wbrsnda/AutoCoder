@@ -132,12 +132,76 @@ function MemorySection({ sid }) {
   )
 }
 
+function SnapshotSection({ sid }) {
+  const [paths, setPaths] = useState('')
+  const [items, setItems] = useState([])
+
+  const refresh = () =>
+    api.listSnapshots(sid).then((r) => setItems(r.items || [])).catch(() => {})
+
+  useEffect(() => {
+    if (sid) refresh()
+  }, [sid])
+
+  const snap = async () => {
+    const ps = paths.split(/[,\s]+/).filter(Boolean)
+    if (!ps.length) return
+    await api.createSnapshot(sid, ps, 'manual')
+    refresh()
+  }
+
+  const rb = async (id) => {
+    await api.rollback(sid, id)
+    refresh()
+  }
+
+  return (
+    <div className="sb-section">
+      <div className="sb-title">📸 快照 / 回滚</div>
+      <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
+        <input
+          value={paths}
+          onChange={(e) => setPaths(e.target.value)}
+          placeholder="file1, file2"
+          style={{
+            flex: 1, minWidth: 0, background: 'var(--bg)',
+            border: '1px solid var(--border)', borderRadius: 6,
+            color: 'var(--text)', padding: '5px 8px', fontSize: 12,
+          }}
+        />
+        <button className="btn-new" style={{ width: 'auto', padding: '5px 10px' }} onClick={snap}>
+          打快照
+        </button>
+      </div>
+      {items.slice(0, 8).map((it) => (
+        <div key={it.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, padding: '3px 0' }}>
+          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text-dim)' }}>
+            {it.label || it.id}
+          </span>
+          <button
+            onClick={() => rb(it.id)}
+            style={{
+              background: 'var(--panel-2)', border: '1px solid var(--border)',
+              borderRadius: 6, color: 'var(--text-dim)', cursor: 'pointer',
+              fontSize: 11, padding: '2px 8px',
+            }}
+          >
+            回滚
+          </button>
+        </div>
+      ))}
+      {!items.length && <div style={{ color: 'var(--text-faint)', fontSize: 12 }}>暂无快照</div>}
+    </div>
+  )
+}
+
 export default function StatusPanel({ snapshot, sid }) {
   return (
     <aside className="statusbar">
       <TokenSection snapshot={snapshot} />
       <ContextSection snapshot={snapshot} />
       <WorkspaceSection snapshot={snapshot} sid={sid} />
+      <SnapshotSection sid={sid} />
       <MemorySection sid={sid} />
     </aside>
   )

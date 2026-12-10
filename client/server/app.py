@@ -38,6 +38,7 @@ from autocoder.cli.console import Console, detect_capabilities
 from autocoder.cli.events import CliEvent
 from autocoder.store.trace import TraceStore
 from autocoder.core.policy import PolicyEngine, PolicyRule, Decision
+from autocoder.core.snapshot import SnapshotStore
 
 
 # 需要用户确认的规则（Phase 2 审批门禁）
@@ -469,6 +470,61 @@ async def session_trace(sid: str):
         "events": ws.trace_store.read(sid),
         "stats": ws.trace_store.stats(sid),
     }
+
+
+def _snapshot_store(ws: WebSession) -> Optional[SnapshotStore]:
+    if ws is None:
+        return None
+    workspace = None
+    if ws.app is not None:
+        try:
+            workspace = ws.app.engine.workspace
+        except Exception:
+            workspace = None
+    if workspace is None:
+        try:
+            from autocoder.cli.paths import resolve_workspace
+            workspace = resolve_workspace(None)
+        except Exception:
+            return None
+    try:
+        return SnapshotStore(workspace)
+    except Exception:
+        return None
+
+
+@app.get("/api/sessions/{sid}/snapshots")
+async def list_snapshots(sid: str):
+    store = _snapshot_store(_get(sid))
+    if store is None:
+        return {"items": []}
+    return {"items": store.list()}
+
+
+@app.post("/api/sessions/{sid}/snapshot")
+async def create_snapshot(sid: str, payload: dict):
+    store = _snapshot_store(_get(sid))
+    if store is None:
+        return JSONResponse({"error": "会话未启动"}, status_code=409)
+    payload = payload or {}
+    paths = payload.get("paths") or []
+    if not paths:
+        return JSONResponse({"error": "paths 为空"}, status_code=400)
+    sid_snap = store.snapshot(paths, label=payload.get("label", ""))
+    return {"ok": True, "snapshot": sid_snap}
+
+
+@app.post("/api/sessions/{sid}/rollback")
+async def rollback(sid: str, payload: dict):
+    store = _snapshot_store(_get(sid))
+    if store is None:
+        return JSONResponse({"error": "会话未启动"}, status_code=409)
+    snap_id = (payload or {}).get("snapshot_id", "")
+    try:
+        restored = store.rollback(snap_id)
+    except KeyError as e:
+        return JSONResponse({"error": str(e)}, status_code=404)
+    return {"ok": True, "restored": restored}
 
 
 @app.get("/api/memory_summary")

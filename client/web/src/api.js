@@ -37,6 +37,12 @@ export const api = {
   readFile: (sid, path) => req(`/file?sid=${sid}&path=${encodeURIComponent(path)}`),
   memories: (sid, path = '') => req(`/memories?sid=${sid}&path=${encodeURIComponent(path)}`),
   memorySummary: (sid) => req(`/memory_summary?sid=${sid}`),
+  listSnapshots: (sid) => req(`/sessions/${sid}/snapshots`),
+  createSnapshot: (sid, paths, label = '') =>
+    req(`/sessions/${sid}/snapshot`, { method: 'POST', body: JSON.stringify({ paths, label }) }),
+  rollback: (sid, snapshot_id) =>
+    req(`/sessions/${sid}/rollback`, { method: 'POST', body: JSON.stringify({ snapshot_id }) }),
+  trace: (sid) => req(`/sessions/${sid}/trace`),
 }
 
 export const EVENT_TYPES = [
