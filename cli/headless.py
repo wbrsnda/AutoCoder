@@ -6,8 +6,9 @@
 - Claude Code：``--output-format json`` 单个 result 对象；``stream-json`` 为 JSONL 事件流
 - Gemini CLI：明确的退出码（0 成功 / 1 运行错误 / 42 输入错误 / 130 中断）
 
-事件流直接复用 ``runtime.events.AgentEvent``，因此 CLI 的 stream-json 与
-Web 端 SSE 消费的是同一套协议，不需要维护第二份进度解析逻辑。
+事件流消费 ``cli.events.CliEvent``（纯数据：type / turn_id / payload），
+由 CLI 自包含引擎产出，本分支单独检出即可运行。
+``_map_event`` 是唯一的映射点，按 type 字符串分发，不绑定具体事件类。
 """
 from __future__ import annotations
 

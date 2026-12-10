@@ -503,5 +503,65 @@ class TestInputAndPaths(unittest.TestCase):
         self.assertEqual(resolve_workspace("/tmp/custom-ws"), Path("/tmp/custom-ws").resolve())
 
 
+# ── 分支独立性：本分支单独检出即可运行 ──────────────────────
+class TestBranchIndependence(unittest.TestCase):
+    """cli/ 不得依赖其它分支 / 并行会话提供的运行时代码。"""
+
+    def test_cli_sources_do_not_reference_external_runtime(self):
+        import autocoder.cli as cli_pkg
+        cli_dir = Path(cli_pkg.__file__).resolve().parent
+        offenders = []
+        for path in sorted(cli_dir.glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            if any(marker in text for marker in (
+                "autocoder.runtime", "runtime.events", "runtime.engine",
+                "from autocoder.runtime",
+            )):
+                offenders.append(path.name)
+        self.assertEqual(offenders, [], f"cli/ 引用了外部运行时: {offenders}")
+
+    def test_import_chain_works_with_runtime_blocked(self):
+        import subprocess
+        code = "\n".join([
+            "import builtins",
+            "_real = builtins.__import__",
+            "def guard(name, *a, **k):",
+            "    if name.startswith('autocoder.runtime'):",
+            "        raise ImportError('external runtime unavailable')",
+            "    return _real(name, *a, **k)",
+            "builtins.__import__ = guard",
+            "import autocoder.cli.runner",
+            "import autocoder.cli.app",
+            "import autocoder.cli.engine",
+            "import autocoder.cli.headless",
+            "import autocoder.cli.commands",
+            "print('SELF_CONTAINED_OK')",
+        ])
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(runtime_root()), capture_output=True, text=True, timeout=90,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("SELF_CONTAINED_OK", proc.stdout)
+
+    def test_cli_event_is_compatible_with_stream_json(self):
+        from autocoder.cli.events import CliEvent
+        from autocoder.cli.headless import _map_event
+        ev = CliEvent.of("agent_message", "turn-9", role="architect", content="done")
+        mapped = _map_event(ev)
+        self.assertEqual(mapped["type"], "message")
+        self.assertEqual(mapped["turn_id"], "turn-9")
+        self.assertEqual(mapped["content"], "done")
+
+    def test_engine_exposes_required_interface(self):
+        from autocoder.cli.engine import CliAgentEngine
+        for name in ("start", "stop", "interrupt", "stream_turn", "get_state"):
+            self.assertTrue(callable(getattr(CliAgentEngine, name, None)), name)
+        eng = CliAgentEngine(workspace_dir=tempfile.gettempdir())
+        for name in ("file_tracker", "token_tracker", "_session_ctx", "mem_workspace"):
+            self.assertTrue(hasattr(eng, name), name)
+        self.assertEqual(eng.get_state()["workspace"], tempfile.gettempdir())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

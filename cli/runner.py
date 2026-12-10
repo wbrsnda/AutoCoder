@@ -2,7 +2,7 @@
 入口编排：解析意图 → 探测终端 → 选择运行模式 → 返回退出码。
 
 这里刻意保持「薄」：不装配引擎、不解析 Agent 事件，只负责把
-CLI（参数 + 终端）与通用运行时（AgentEngine）接起来。
+CLI（参数 + 终端）与自包含引擎（CliAgentEngine）接起来。
 """
 from __future__ import annotations
 

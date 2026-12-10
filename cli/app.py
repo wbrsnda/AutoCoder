@@ -1,8 +1,9 @@
 """
 CLI 侧的应用适配层。
 
-本层**不重复装配引擎**，而是复用 ``autocoder.runtime.engine.AgentEngine``
-（由通用运行时提供：MCP / LLM / Graph / Harness / Memory 装配 + 结构化事件流）。
+本层复用 ``autocoder.cli.engine.CliAgentEngine`` —— CLI 分支**自包含**的装配
+（MCP / LLM / Graph / Harness / Memory + 结构化事件流，只依赖仓库已提交模块，
+不引用其它分支的运行时代码）。
 在此之上补齐「入口」专属能力：
 
 - 启动配置覆盖（模型 / 工作区 / 沙箱 / 工具预算），且工作区默认锚定项目根，
@@ -29,14 +30,10 @@ from autocoder.cli.args import Options
 from autocoder.cli.console import Console, TerminalCapabilities
 from autocoder.cli.paths import resolve_workspace, runtime_root
 from autocoder.cli.sessions import SessionStore, SessionRecord, normalize_session_id
-
-# 事件类型使用字符串常量比较，避免与 runtime.events 的枚举强耦合
-EV_TURN_STARTED = "turn_started"
-EV_TURN_COMPLETED = "turn_completed"
-EV_TURN_ABORTED = "turn_aborted"
-EV_ERROR = "error"
-EV_AGENT_MESSAGE = "agent_message"
-EV_TOOL_FINISHED = "tool_call_finished"
+from autocoder.cli.events import (
+    EV_AGENT_MESSAGE, EV_ERROR, EV_TOOL_FINISHED, EV_TURN_ABORTED,
+    EV_TURN_COMPLETED, EV_TURN_STARTED,
+)
 
 
 @dataclass
@@ -59,7 +56,7 @@ class TurnResult:
 
 
 class AutoCoderApp:
-    """CLI ↔ AgentEngine 适配门面。"""
+    """CLI ↔ CliAgentEngine 适配门面。"""
 
     def __init__(
         self,
@@ -93,9 +90,9 @@ class AutoCoderApp:
     async def start(self) -> None:
         self._apply_overrides()
 
-        from autocoder.runtime.engine import AgentEngine
+        from autocoder.cli.engine import CliAgentEngine
 
-        self.engine = AgentEngine(
+        self.engine = CliAgentEngine(
             workspace_dir=str(self.workspace),
             sandbox=self.options.sandbox or os.getenv("AUTOCODER_SANDBOX", "workspace_write"),
             verbose=(not self.options.is_headless) or self.options.verbose,
@@ -327,8 +324,8 @@ class AutoCoderApp:
     async def _restart_engine(self) -> None:
         """重启引擎（LLM / MCP Server 绑定在启动时，热切换需要重建）。"""
         await self.engine.stop()
-        from autocoder.runtime.engine import AgentEngine
-        self.engine = AgentEngine(
+        from autocoder.cli.engine import CliAgentEngine
+        self.engine = CliAgentEngine(
             workspace_dir=str(self.workspace),
             sandbox=self.options.sandbox or os.getenv("AUTOCODER_SANDBOX", "workspace_write"),
             verbose=(not self.options.is_headless) or self.options.verbose,

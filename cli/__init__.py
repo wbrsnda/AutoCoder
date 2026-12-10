@@ -17,6 +17,10 @@ AutoCoder 统一入口层（Universal CLI Entry）。
 
 本模块保持极轻量，只在真正需要时才导入重量级依赖（langgraph / mcp 等），
 保证 ``autocoder --version`` / ``--help`` 在没有配置 LLM 的环境里也能秒回。
+
+装配是**自包含**的：``cli/engine.py`` + ``cli/events.py`` + ``cli/mcp_tools.py``
+只依赖仓库已提交模块，不引用任何其它会话 / 分支的运行时代码，
+因此本分支单独检出即可运行。
 """
 from __future__ import annotations
 
