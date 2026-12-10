@@ -30,10 +30,31 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from dataclasses import asdict, is_dataclass
+
 from autocoder.cli.app import AutoCoderApp
 from autocoder.cli.args import Options
 from autocoder.cli.console import Console, detect_capabilities
-from autocoder.runtime.events import AgentEvent
+from autocoder.cli.events import CliEvent
+
+
+def _ev_dict(ev) -> dict:
+    """把任意事件对象序列化为 dict。
+
+    引擎可能产出 AgentEvent（runtime.events）或 CliEvent（cli.events），
+    这里 duck-typing 兼容，避免 Web 层与某一具体事件协议强耦合。
+    """
+    to_dict = getattr(ev, "to_dict", None)
+    if callable(to_dict):
+        return to_dict()
+    if is_dataclass(ev):
+        return asdict(ev)
+    return {
+        "type": getattr(ev, "type", ""),
+        "turn_id": getattr(ev, "turn_id", ""),
+        "payload": getattr(ev, "payload", {}) or {},
+        "ts": getattr(ev, "ts", time.time()),
+    }
 
 ROOT = Path(__file__).resolve().parents[2]  # client/server/app.py -> 仓库根
 
@@ -71,8 +92,8 @@ class WebSession:
         if q in self.subscribers:
             self.subscribers.remove(q)
 
-    def publish(self, event: AgentEvent) -> None:
-        self.history.append(event.to_dict())
+    def publish(self, event) -> None:
+        self.history.append(_ev_dict(event))
         for q in list(self.subscribers):
             q.put_nowait(event)
 
@@ -86,7 +107,8 @@ class WebSession:
 
 
 SESSIONS: dict[str, WebSession] = {}
-_TURN_LOCK = asyncio.Lock()   # 全局单活跃 turn（引擎的 scheduler 亦为单活跃）
+# 注意：不做全局 turn 锁。每个会话独立引擎，可并发；同会话用 ws.task 防重。
+# 历史上这里有一把全局 asyncio.Lock，会把「某个 turn 挂起」放大成所有会话卡死。
 
 
 def _get(sid: str) -> Optional[WebSession]:
@@ -133,12 +155,10 @@ async def lifespan(app: FastAPI):
     # 预创建一个默认会话，前端首屏即可用
     _new_session("新会话")
     yield
-    for ws in SESSIONS.values():
-        if ws.app is not None:
-            try:
-                await ws.app.stop()
-            except Exception:
-                pass
+    # 刻意不调用 app.stop()：MCP stdio_client 的 anyio cancel scope 与进入它的
+    # 任务绑定，跨任务 aclose 会抛异常并污染进程内状态。引擎采用「懒启动 + 常驻」，
+    # 随进程退出由 uvicorn / OS 统一回收 MCP 子进程。
+    # 这也是多会话稳定可用的前提（已验证：多引擎共存不 stop 时全部正常）。
 
 
 app = FastAPI(title="AutoCoder", lifespan=lifespan)
@@ -149,18 +169,20 @@ app.add_middleware(
 
 async def _run_turn(ws: WebSession, content: str) -> None:
     try:
-        async with _TURN_LOCK:
-            app = await ws.ensure_started()
+        app = await ws.ensure_started()
 
-            def on_event(ev: AgentEvent) -> None:
-                ws.publish(ev)
+        def on_event(ev) -> None:
+            ws.publish(ev)
 
-            await app.run_turn(content, on_event=on_event)
+        result = await app.run_turn(content, on_event=on_event)
+        print(f"[turn] {ws.id} status={result.status} error={result.error!r}", flush=True)
     except Exception as e:
-        ws.publish(AgentEvent.error("", f"运行时异常: {e}"))
+        import traceback
+        traceback.print_exc()
+        ws.publish(CliEvent.of("error", "", message=f"运行时异常: {e}"))
     finally:
         try:
-            ws.publish(AgentEvent.status_update("", _build_state(ws)))
+            ws.publish(CliEvent.of("status_update", "", snapshot=_build_state(ws)))
         except Exception:
             pass
 
@@ -204,8 +226,9 @@ async def delete_session(sid: str):
     if ws.task and not ws.task.done():
         if ws.app:
             await ws.app.abort()
-    if ws.app:
-        await ws.app.stop()
+    # 刻意不调用 ws.app.stop()：跨任务关闭 MCP stdio_client 的 anyio cancel scope
+    # 会抛 "Attempted to exit cancel scope in a different task" 并污染进程内
+    # anyio/asyncio 状态，使后续启动的引擎 LLM 调用永久挂起（见 lifespan 注释）。
     del SESSIONS[sid]
     return {"ok": True}
 
@@ -291,7 +314,8 @@ async def event_stream(sid: str, request: Request):
                     break
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=15)
-                    yield ev.to_sse()
+                    d = _ev_dict(ev)
+                    yield f"event: {d['type']}\ndata: {json.dumps(d, ensure_ascii=False, default=str)}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"
         finally:
