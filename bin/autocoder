@@ -1,0 +1,31 @@
+#!/bin/sh
+# AutoCoder 统一启动器（macOS / Linux / Git Bash / WSL）
+#
+# 用法：把 bin/ 加入 PATH，之后在任意目录执行 `autocoder` 即可唤起交互。
+# 关键点：从脚本自身位置反推项目根，不依赖当前工作目录。
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+
+if [ -n "${AUTOCODER_HOME:-}" ]; then
+    ROOT="$AUTOCODER_HOME"
+fi
+export AUTOCODER_HOME="$ROOT"
+
+if [ -x "$ROOT/.venv/bin/python" ]; then
+    PY="$ROOT/.venv/bin/python"
+elif [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
+    PY="$ROOT/.venv/Scripts/python.exe"
+elif [ -n "${PYTHON:-}" ]; then
+    PY="$PYTHON"
+else
+    PY="python3"
+fi
+
+# 保证管道/重定向场景下的 UTF-8 输出
+export PYTHONUTF8=1
+export PYTHONIOENCODING="${PYTHONIOENCODING:-utf-8:replace}"
+
+cd "$ROOT"
+exec "$PY" -m autocoder.cli "$@"

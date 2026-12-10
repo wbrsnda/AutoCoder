@@ -14,6 +14,7 @@
 
 | 能力 | 说明 |
 |------|------|
+| **统一多终端入口** | 交互 REPL / `-p` 非交互 / `text·json·stream-json` 输出 / Slash 命令 / 会话恢复；macOS·Linux·cmd.exe·PowerShell·CI 管道均可唤起 |
 | **Architect-Coder 双 Agent** | Architect 规划+审查，Coder 执行+写码，物理阻断角色越界 |
 | **15 个 MCP 工具** | 文件读写/搜索/批量操作/移动删除/Git/Shell，完整沙箱隔离 |
 | **Web Search** | Bing + DuckDuckGo 双引擎，0.5s 返回标题+URL+摘要 |
@@ -58,12 +59,18 @@ python3 -m venv .venv
 cp .env.example .env
 # 编辑 .env，填入 LLM_BASE_URL / LLM_API_KEY / ARCHITECT_MODEL / CODER_MODEL
 
-# 3. 运行（必须在仓库根目录，因为包入口是 autocoder/）
-.venv/bin/python -m autocoder.main
+# 3. 运行（任选其一，不再要求必须在仓库根目录）
+./bin/autocoder                          # macOS / Linux / Git Bash / WSL
+bin\autocoder.cmd                        # Windows cmd.exe
+bin\autocoder.ps1                        # PowerShell
+.venv/bin/python -m autocoder.cli        # 直接用模块入口
+.venv/bin/python -m autocoder.main       # 旧入口，等价转发（兼容保留）
 ```
 
-> 源码平铺在仓库根目录，但统一以 `autocoder.*` 导入；
-> `autocoder/__init__.py` 会把包搜索路径指回根目录，无需再复制一层源码。
+> 把 `bin/` 目录加入 `PATH` 后，在**任意目录**执行 `autocoder` 即可唤起交互。
+> 启动器从自身位置反推项目根，工作区默认锚定项目根，不再随 CWD 漂移。
+> 源码平铺在仓库根目录，统一以 `autocoder.*` 导入；`autocoder/__init__.py`
+> 会把包搜索路径指回根目录，无需再复制一层源码。
 
 ### .env 配置
 
@@ -95,6 +102,95 @@ AUTOCODER_SANDBOX=workspace_write
 # 代理（可选，用于 DDG 搜索）
 PROXY=http://127.0.0.1:7890
 ```
+
+---
+
+## 🧭 统一入口（多终端 / 多模式）
+
+入口层 `cli/` 把「怎么启动、怎么交互、输出给谁看」与 Agent 引擎解耦，
+复用 `runtime/` 的通用运行时（`AgentEngine` + 结构化事件流），CLI 与 Web 共用同一套装配。
+设计参考 Claude Code、OpenAI Codex CLI、Gemini CLI 的入口约定。
+
+### 三种运行模式
+
+| 模式 | 触发方式 | 行为 |
+|------|----------|------|
+| 交互 REPL | `autocoder` / `autocoder "初始任务"` / `autocoder -i "..."` | 保持会话，支持 slash 命令、输入排队（steering） |
+| 非交互 | `-p "任务"` / `--no-interactive` / stdin 非 TTY | 执行完打印结果并退出，适用于脚本、CI、Git Hook |
+| 结构化查询 | `--version` / `--doctor` / `--list-sessions` | 不启动引擎，直接返回 |
+
+### 常用命令
+
+```bash
+# 交互
+autocoder
+autocoder "分析项目结构"
+autocoder --model LongCat-2.5 --sandbox read_only
+
+# 一次性任务（进度写 stderr，结果写 stdout，可安全重定向/管道）
+autocoder -p "解释 src/main.py"
+cat error.log | autocoder -p "定位根因"
+autocoder -p "列出 TODO" --output-format json | jq .result
+autocoder -p "重构" --output-format stream-json
+autocoder -p "总结" --output-last-message result.txt
+
+# 流式多轮输入（Claude Code 风格 JSONL）
+printf '%s\n' '{"type":"user","text":"第一步"}' '{"type":"user","text":"第二步"}' \
+  | autocoder -p --input-format stream-json --output-format stream-json
+
+# 会话
+autocoder -c "继续上一轮"                  # 恢复当前工作目录最近的会话
+autocoder --resume <session-id> -p "补测试"
+autocoder --list-sessions
+autocoder --session-id review-2026 -p "只做审查"
+autocoder --no-session-persistence -p "临时任务"
+
+# 自检
+autocoder --doctor                          # 环境 + 终端能力 + 依赖，不连 LLM
+```
+
+### 输出格式与退出码
+
+| `--output-format` | 说明 |
+|-------------------|------|
+| `text`（默认） | 仅最终回复写到 stdout；引擎进度全部走 stderr |
+| `json` | 单个 result 对象：`result` `session_id` `num_turns` `total_tool_calls` `duration_ms` `usage` `is_error` |
+| `stream-json` | JSONL 事件流：`init` → `prompt` → `message` / `item.*` / `phase` / `usage` → `result` → `final` |
+
+退出码：`0` 成功 · `1` 运行错误 · `42` 参数/输入错误 · `53` 轮次上限 · `130` 用户中断。
+
+### Slash 命令（交互会话内）
+
+输入 `/` 查看全部。只读命令（`/help` `/status` `/cost` `/history` `/sessions`
+`/doctor` `/terminal` `/memory` `/skills` `/version`）在 Turn 进行中**立即执行**；
+其余命令会排队到当前轮次结束后运行。
+
+| 命令 | 作用 |
+|------|------|
+| `/help` `/exit` `/clear` | 帮助 / 退出 / 清空上下文并开启新会话 |
+| `/model [name]` | 查看或热切换模型（支持 `arch=<n> coder=<n>`） |
+| `/sandbox [mode]` `/workspace [path]` | 查看或热切换沙箱 / 工作区 |
+| `/compact` | 立即整合记忆 |
+| `/status` `/cost` `/history` `/sessions` | 状态 / token 用量 / 输入历史 / 可恢复会话 |
+| `/doctor` `/terminal` | 环境自检 / 当前终端能力画像 |
+
+### 多终端适配
+
+| 终端 | 唤起方式 | 说明 |
+|------|----------|------|
+| macOS / Linux TTY | `./bin/autocoder` | `prompt_toolkit` 提供输入历史、行编辑 |
+| Windows Terminal / PowerShell | `bin\autocoder.ps1` 或 `.cmd` | 自动开启 VT / ConPTY 颜色 |
+| 传统 `cmd.exe` | `bin\autocoder.cmd` | 自动降级：朴素 `input()`、emoji→ASCII 标记、ANSI 剥离、UTF-8 安全写入 |
+| IDE 集成终端 / CI 管道 | `autocoder -p ...` | 非 TTY 自动进入 headless，不依赖控制序列 |
+| 重定向到文件 | `autocoder -p "..." > out.txt` | 进度走 stderr，stdout 只有干净结果 |
+
+环境变量：`NO_COLOR` `FORCE_COLOR` `TERM=dumb` `AUTOCODER_ASCII`
+`AUTOCODER_SIMPLE_INPUT` `AUTOCODER_HOME` `AUTOCODER_CONFIG_DIR`。
+颜色/emoji 不可用时自动降级，不会因 `cp936` 之类代码页抛 `UnicodeEncodeError`。
+
+> 说明：`--continue` / `--resume` 恢复的是**对话连续性与会话日志**（压缩成
+> 一段 SystemRuntime 上下文注入首轮）；LangGraph 目前用进程内 `MemorySaver`，
+> 工具缓存 / checkpointer 不跨进程恢复。
 
 ---
 
@@ -172,6 +268,18 @@ PROXY=http://127.0.0.1:7890
 ```
 autocoder/
 ├── __init__.py               # 包入口：把 __path__ 指回仓库根（源码平铺）
+├── main.py                   # 兼容入口：转发到 autocoder.cli（原 REPL 已迁移）
+├── cli/                      # ★ 统一入口层（本次新增）
+│   ├── args.py / runner.py   #   参数解析与模式编排
+│   ├── console.py            #   终端能力探测 + 输出降级（TTY/颜色/emoji/编码）
+│   ├── app.py                #   CLI ↔ AgentEngine 适配、会话、状态快照
+│   ├── session.py / input.py #   交互 REPL / 多终端输入读取
+│   ├── headless.py           #   text / json / stream-json 输出
+│   ├── commands.py           #   Slash 命令注册表
+│   ├── sessions.py / paths.py#   会话持久化 / 路径与环境解析
+│   └── __main__.py           #   python -m autocoder.cli
+├── runtime/                  # 通用运行时：AgentEngine 装配 + 结构化事件协议
+├── bin/                      # 跨平台启动器：autocoder / .cmd / .bat / .ps1
 ├── models/turn.py            # TurnContext / TurnStatus / TurnPhase
 ├── agent/
 │   ├── state_machine.py      # LangGraph 5 节点状态机
