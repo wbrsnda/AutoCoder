@@ -33,7 +33,7 @@ ENV/
 env/
 .venv/
 .env/
-autocoder/          # ← 如果你的 conda 环境也叫这个名，可能需要删除这行
+# 不要忽略 autocoder/：它是项目源码包。conda/venv 环境请用上面的 venv/ .venv/ 隔离
 .conda/
 conda-meta/
 
@@ -105,16 +105,25 @@ logs/
 
 # ============================================
 # AutoCoder 项目专属
+# 注意：gitignore 不支持行内注释，注释必须单独一行，否则规则会失效
 # ============================================
-workspace/              # Agent 操作的工作目录（用户文件，不应提交）
-sessions/               # 会话历史（如果有持久化）
-*.db                    # SQLite / ChromaDB 数据库文件
-chroma_db/              # ChromaDB 持久化目录
+# Agent 操作的工作目录（用户文件，不应提交）
+workspace/
+# 会话历史
+sessions/
+# SQLite / ChromaDB 数据库文件
+*.db
+# ChromaDB 持久化目录
+chroma_db/
 *.sqlite
 *.sqlite3
-checkpoints/            # MemorySaver checkpoint
-memory/                 # LangGraph 持久化
-output/                 # 运行产出
+# MemorySaver checkpoint
+checkpoints/
+# 不要忽略 memory/：它是记忆模块的源码目录（LangGraph 持久化走 checkpoints/）
+# 运行产出
+output/
+# WorkBuddy 会话记忆/工具数据（不属于项目源码）
+.workbuddy/
 
 # ============================================
 # 模型与大文件
@@ -125,7 +134,8 @@ output/                 # 运行产出
 *.pt
 *.pth
 *.h5
-models/
+# 不要忽略 models/：它是 TurnContext / TurnStatus / TurnPhase 的源码包
+# 模型权重请用 weights/ 或 *.bin 等规则覆盖
 weights/
 
 # ============================================

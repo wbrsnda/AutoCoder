@@ -1,8 +1,9 @@
 langchain>=0.3.0
 langchain-openai
 langgraph>=0.2.0
-mcp>=1.0.0
+mcp>=1.0.0,<2
 python-dotenv
 rich
 duckduckgo-search
 tiktoken
+PyYAML>=6.0

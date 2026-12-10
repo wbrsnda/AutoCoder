@@ -50,30 +50,45 @@ User Input
 ## 🚀 快速开始
 
 ```bash
-# 1. 环境
-conda create -n autocoder python=3.11 && conda activate autocoder
-pip install -r requirements.txt
+# 1. 环境（Python 3.11+，推荐独立虚拟环境）
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 
-# 2. 模型 (Ollama)
-ollama pull gemma4
-ollama create gemma4:32k -f modelfile  # num_ctx=32768
+# 2. 配置 .env（任何 OpenAI 兼容接口都可以）
+cp .env.example .env
+# 编辑 .env，填入 LLM_BASE_URL / LLM_API_KEY / ARCHITECT_MODEL / CODER_MODEL
 
-# 3. 配置 .env
-cp .env.example autocoder/.env
-
-# 4. 运行
-python -m autocoder.main
+# 3. 运行（必须在仓库根目录，因为包入口是 autocoder/）
+.venv/bin/python -m autocoder.main
 ```
 
+> 源码平铺在仓库根目录，但统一以 `autocoder.*` 导入；
+> `autocoder/__init__.py` 会把包搜索路径指回根目录，无需再复制一层源码。
+
 ### .env 配置
+
+本地 Ollama：
 
 ```env
 LLM_BASE_URL=http://localhost:11434/v1
 LLM_API_KEY=ollama
 ARCHITECT_MODEL=gemma4:32k
 CODER_MODEL=gemma4:32k
-MODEL_CONTEXT_WINDOW=32768
+```
 
+或云端 OpenAI 兼容接口（示例为 LongCat）：
+
+```env
+LLM_BASE_URL=https://api.longcat.chat/openai/v1
+LLM_API_KEY=<你的 API Key>
+ARCHITECT_MODEL=LongCat-2.5
+CODER_MODEL=LongCat-2.5
+```
+
+公共项：
+
+```env
+MODEL_CONTEXT_WINDOW=32768
 WORKSPACE_DIR=./workspace
 AUTOCODER_SANDBOX=workspace_write
 
@@ -156,6 +171,8 @@ PROXY=http://127.0.0.1:7890
 
 ```
 autocoder/
+├── __init__.py               # 包入口：把 __path__ 指回仓库根（源码平铺）
+├── models/turn.py            # TurnContext / TurnStatus / TurnPhase
 ├── agent/
 │   ├── state_machine.py      # LangGraph 5 节点状态机
 │   └── prompts.py            # Architect + Coder System Prompts
