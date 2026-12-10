@@ -21,6 +21,7 @@ from autocoder.orchestrator.hook_engine import HookEngine
 from autocoder.skills.builtin import match_skill
 from autocoder.context.file_tracker import FileTracker
 from autocoder.models.turn import TurnContext, TurnPhase
+from autocoder.runtime.events import AgentEvent, EventType
 from autocoder.utils.config import Config
 from autocoder.harness import (
     ToolInvoker, PermissionPolicy, TelemetryCollector,
@@ -215,6 +216,8 @@ def build_graph(
     token_tracker: TokenTracker = None,
     audit_logger: AuditLogger = None,
     permission_policy: PermissionPolicy = None,
+    event_sink=None,
+    verbose: bool = True,
 ):
     if hook_engine is None:
         hook_engine = HookEngine()
@@ -236,6 +239,23 @@ def build_graph(
 
     all_tools = mcp_tools + ([rag_tool] if rag_tool else []) + memory_tools
     tool_map = {t.name: t for t in all_tools}
+
+    # ── 事件桥：把节点进度以结构化事件推给外部（Web/CLI 共用）──
+    import inspect as _inspect
+
+    async def _emit(event: AgentEvent) -> None:
+        if event_sink is None:
+            return
+        try:
+            res = event_sink(event)
+            if _inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+
+    def _p(msg: str) -> None:
+        if verbose:
+            print(msg)
 
     # Architect 只读工具集 — 可直接读文件，不委派 Coder
     ARCHITECT_READONLY_NAMES = {
@@ -314,6 +334,8 @@ def build_graph(
         print(f"\n{'─'*60}")
         print(f"🔎 [ArchIN] messages={len(raw_msgs)} turn={turn_ctx.turn_id} tool_calls={turn_ctx.tool_calls}")
         print(token_tracker.format_status_line(raw_msgs))
+        await _emit(AgentEvent.phase(turn_ctx.turn_id, TurnPhase.ARCHITECTURE.value))
+        await _emit(AgentEvent.token_update(turn_ctx.turn_id, token_tracker.get_status(raw_msgs)))
 
         remove_updates, prompt_msgs, was_compressed = await compress_history_if_needed(
             raw_msgs, architect_llm, token_tracker, Config.KEEP_RECENT_MESSAGES
@@ -345,6 +367,8 @@ def build_graph(
             turn_ctx.phase = TurnPhase.DELEGATION
 
             print(f"\n🛡️  [PlannerGuard] Forced delegation:\n{content}\n")
+            await _emit(AgentEvent.agent_message(turn_ctx.turn_id, "architect", content))
+            await _emit(AgentEvent.phase(turn_ctx.turn_id, TurnPhase.DELEGATION.value, delegation=content[:500]))
 
             return {
                 "messages": remove_updates + [msg],
@@ -432,6 +456,7 @@ def build_graph(
             }
 
         print(f"\n🏛️  Architect:\n{content}\n")
+        await _emit(AgentEvent.agent_message(turn_ctx.turn_id, "architect", content))
 
         delegation = ""
         if "DELEGATE TO CODER:" in content:
@@ -440,6 +465,7 @@ def build_graph(
             # 不再强行只取第一行：
             # mcp_write_file / mcp_append_file / mcp_apply_patch 可能携带多行内容。
             turn_ctx.phase = TurnPhase.DELEGATION
+            await _emit(AgentEvent.phase(turn_ctx.turn_id, TurnPhase.DELEGATION.value, delegation=delegation[:500]))
 
         if "AWAITING USER INPUT" in content and not delegation:
             # ★ 验证守卫：如果 Coder 刚修改了文件但 Architect 没验证，
@@ -483,6 +509,8 @@ def build_graph(
             turn_ctx.complete(content)
             print(f"📊 {turn_ctx.to_event()}")
             print(token_tracker.format_audit_panel())
+            await _emit(AgentEvent.token_update(turn_ctx.turn_id, token_tracker.get_status(raw_msgs)))
+            await _emit(AgentEvent.turn_completed(turn_ctx.turn_id, summary=content[:500]))
             tel = turn_telemetry.get(turn_ctx.turn_id)
             if tel and tel.spans:
                 summary = tel.summarize()
@@ -517,6 +545,8 @@ def build_graph(
 
         delegation = state.get("delegation", "")
         turn_ctx.phase = TurnPhase.EXECUTION
+        await _emit(AgentEvent.phase(turn_ctx.turn_id, TurnPhase.EXECUTION.value))
+        await _emit(AgentEvent.token_update(turn_ctx.turn_id, token_tracker.get_status(raw_msgs)))
 
         # ★ Deterministic ToolCall Fast Path
         # 对简单明确的 delegation，直接生成 tool_call，不再依赖 Coder 模型的 function calling 稳定性。
@@ -566,6 +596,7 @@ def build_graph(
             print(f"\n💻 Coder:\n{content[:400]}{'...' if len(content) > 400 else ''}\n")
         else:
             print("\n🔧 Coder: thinking...")
+        await _emit(AgentEvent.agent_message(turn_ctx.turn_id, "coder", content))
 
         # ★ Coder Fallback：LLM 未产出 tool_calls 时，兜底再尝试确定性解析
         if not res.tool_calls and delegation:
@@ -625,6 +656,10 @@ def build_graph(
                 blocked_indices.add(i)
             calls.append((tool_name, tool_args))
 
+        for i, (tool_name, tool_args) in enumerate(calls):
+            tc_id = last_msg.tool_calls[i].get("id", "") if i < len(last_msg.tool_calls) else ""
+            await _emit(AgentEvent.tool_started(turn_id, tool_name, tool_args, tool_call_id=tc_id, index=i))
+
         results = await invoker.invoke_many(calls, telemetry)
 
         tool_msgs = []
@@ -633,6 +668,11 @@ def build_graph(
             # Architect blocked tool → 返回错误消息而非执行
             if i in blocked_indices:
                 blocked_msg = f"Access denied: Architect cannot call '{tc['name']}'. Delegate write/execute to Coder instead."
+                await _emit(AgentEvent.tool_finished(
+                    turn_id, tc["name"], dict(tc.get("args", {}) or {}), blocked_msg,
+                    success=False, blocked=True, error=blocked_msg,
+                    tool_call_id=tc["id"], index=i,
+                ))
                 tool_msgs.append(ToolMessage(content=blocked_msg, tool_call_id=tc["id"]))
                 tool_results.append({"tool_name": tc["name"], "tool_args": dict(tc.get("args",{}) or {}), "content": blocked_msg, "success": False})
                 continue
@@ -657,6 +697,12 @@ def build_graph(
                 "success": result.success,
                 "duration_ms": result.span.duration_ms,
             })
+            await _emit(AgentEvent.tool_finished(
+                turn_id, result.tool_name, result.args, content,
+                success=result.success, duration_ms=result.span.duration_ms or 0.0,
+                tool_call_id=tc["id"], index=i, blocked=result.blocked,
+                error=result.error or "",
+            ))
 
         # 可观测性输出
         print("\n" + telemetry.format_table())
@@ -667,6 +713,7 @@ def build_graph(
             f"changed_unread={stats['changed_unread']}, "
             f"tool_calls={stats['tool_calls_total']}"
         )
+        await _emit(AgentEvent.context_update(turn_id, stats))
 
         return {
             "messages": tool_msgs,
@@ -686,6 +733,10 @@ def build_graph(
                 name="SystemRuntime",
             )
             print(f"⚠️  [Budget] Exhausted at {count}/{turn_ctx.max_tool_calls}")
+            await _emit(AgentEvent.agent_message(
+                turn_ctx.turn_id, "system",
+                f"工具调用预算耗尽（{count}/{turn_ctx.max_tool_calls}），强制输出报告。",
+            ))
             return {"messages": [steering], "tool_call_count": count, "budget_exhausted": True}
         return {"tool_call_count": count}
 
@@ -697,6 +748,7 @@ def build_graph(
         if context_summary:
             report += "\n\n" + context_summary
         print(f"\n📋 Coder Report:\n{report[:4000]}\n")
+        await _emit(AgentEvent.agent_message(turn_ctx_id := _get_ctx().turn_id, "coder_report", report))
         return {"messages": [AIMessage(content=report)], "current_role": ROLE_CODER_REPORT}
 
     # ══════════════════════════════════════════════════

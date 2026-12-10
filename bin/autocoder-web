@@ -1,0 +1,56 @@
+#!/bin/sh
+# AutoCoder Web 客户端启动器（macOS / Linux / Git Bash / WSL）
+#
+# 用法：把 bin/ 加入 PATH，之后执行 `autocoder-web` 启动 Web 界面。
+# 默认生产模式：先构建前端（client/web/dist），再由 FastAPI 单端口(8000)托管。
+#
+# 环境变量：
+#   PORT     监听端口（默认 8000）
+#   HOST     监听地址（默认 0.0.0.0）
+#   AUTOCODER_HOME  运行时根（默认自动反推）
+#
+# 选项：
+#   --no-build   跳过前端构建（使用已有 dist）
+#   --reload     开发模式：后端热重载（前端请另开 `npm run dev`）
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+if [ -n "${AUTOCODER_HOME:-}" ]; then
+    ROOT="$AUTOCODER_HOME"
+fi
+export AUTOCODER_HOME="$ROOT"
+export PYTHONUTF8=1
+export PYTHONIOENCODING="${PYTHONIOENCODING:-utf-8:replace}"
+
+if [ -x "$ROOT/.venv/bin/python" ]; then
+    PY="$ROOT/.venv/bin/python"
+elif [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
+    PY="$ROOT/.venv/Scripts/python.exe"
+elif [ -n "${PYTHON:-}" ]; then
+    PY="$PYTHON"
+else
+    PY="python3"
+fi
+
+cd "$ROOT"
+
+BUILD=1
+RELOAD=""
+for arg in "$@"; do
+    case "$arg" in
+        --no-build) BUILD=0 ;;
+        --reload)   RELOAD="--reload" ;;
+    esac
+done
+
+if [ "$BUILD" = "1" ] && [ -f "$ROOT/client/web/package.json" ]; then
+    echo "🔨 构建前端…"
+    (cd "$ROOT/client/web" && npm run build) || echo "⚠️  前端构建失败，改用已有 dist"
+fi
+
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-8000}"
+
+echo "🌐 AutoCoder Web: http://localhost:${PORT}"
+exec "$PY" -m uvicorn client.server.app:app --host "$HOST" --port "$PORT" $RELOAD

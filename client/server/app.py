@@ -1,0 +1,391 @@
+"""AutoCoder Web 后端 —— FastAPI + SSE。
+
+架构：**复用统一入口层** `autocoder.cli.app.AutoCoderApp`，
+每个 Web 会话对应一个 AutoCoderApp 实例（懒启动），
+因此 Web 与 CLI 共享同一套：
+  - 会话持久化（--resume / --continue 同一份 SessionStore）
+  - 模型 / 沙箱 / 工作区热切换
+  - AgentEngine 结构化事件流（runtime.events.AgentEvent）
+
+REST：会话管理 / 发消息 / 中断 / 状态 / 文件 / 记忆
+SSE ：实时推送 turn 事件（消息、工具调用、token、阶段）
+
+运行（生产，单端口）：.venv/bin/uvicorn client.server.app:app --port 8000
+运行（开发，热更新）：.venv/bin/uvicorn client.server.app:app --reload --port 8000
+                         + cd client/web && npm run dev
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from autocoder.cli.app import AutoCoderApp
+from autocoder.cli.args import Options
+from autocoder.cli.console import Console, detect_capabilities
+from autocoder.runtime.events import AgentEvent
+
+ROOT = Path(__file__).resolve().parents[2]  # client/server/app.py -> 仓库根
+
+
+# ── Web 会话：包一个 AutoCoderApp ─────────────────────────
+@dataclass
+class WebSession:
+    id: str
+    title: str
+    created_at: float
+    app: Optional[AutoCoderApp] = None
+    history: list = field(default_factory=list)      # 事件历史（重连回放）
+    subscribers: list = field(default_factory=list)  # 每条 SSE 连接一个 Queue
+    task: Optional[asyncio.Task] = None
+    started: bool = False
+
+    async def ensure_started(self) -> AutoCoderApp:
+        if self.started and self.app is not None:
+            return self.app
+        # mode=headless：让引擎内部 print 静音（verbose=False），事件走 SSE
+        opts = Options(mode="headless", session_id=self.id)
+        caps = detect_capabilities(no_color=True, ascii_only=True)
+        app = AutoCoderApp(opts, Console(caps), caps)
+        await app.start()
+        self.app = app
+        self.started = True
+        return app
+
+    def subscribe(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue()
+        self.subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        if q in self.subscribers:
+            self.subscribers.remove(q)
+
+    def publish(self, event: AgentEvent) -> None:
+        self.history.append(event.to_dict())
+        for q in list(self.subscribers):
+            q.put_nowait(event)
+
+    def to_meta(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "created_at": self.created_at,
+            "messages": len([h for h in self.history if h["type"] == "agent_message"]),
+        }
+
+
+SESSIONS: dict[str, WebSession] = {}
+_TURN_LOCK = asyncio.Lock()   # 全局单活跃 turn（引擎的 scheduler 亦为单活跃）
+
+
+def _get(sid: str) -> Optional[WebSession]:
+    return SESSIONS.get(sid)
+
+
+def _new_session(title: str = "新会话") -> WebSession:
+    sid = uuid.uuid4().hex[:12]
+    ws = WebSession(id=sid, title=title, created_at=time.time())
+    SESSIONS[sid] = ws
+    return ws
+
+
+# ── 状态快照（合并 cli 状态 + 引擎上下文）────────────────
+def _build_state(ws: WebSession) -> dict:
+    if ws.app is None:
+        return {
+            "phase": "idle", "status": "idle", "turn_id": "",
+            "tool_calls": 0, "max_tool_calls": 15,
+            "context": {"files_read": 0, "files_stale": 0, "changed_unread": 0,
+                        "dirs_listed": 0, "tool_calls_total": 0},
+            "token": {"cum_input": 0, "cum_output": 0, "api_calls": 0, "window": 32768},
+            "workspace": "", "sandbox": "", "architect_model": "", "coder_model": "",
+            "session_id": ws.id, "title": ws.title,
+        }
+    try:
+        st = ws.app.status()
+        tok = ws.app.usage()
+        ctx = ws.app.engine.get_state().get("context", {})
+        return {
+            **st,
+            "token": tok,
+            "context": ctx,
+            "session_id": ws.id,
+            "title": ws.title,
+        }
+    except Exception:
+        return {"session_id": ws.id, "title": ws.title}
+
+
+# ── 生命周期 ─────────────────────────────────────────────
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 预创建一个默认会话，前端首屏即可用
+    _new_session("新会话")
+    yield
+    for ws in SESSIONS.values():
+        if ws.app is not None:
+            try:
+                await ws.app.stop()
+            except Exception:
+                pass
+
+
+app = FastAPI(title="AutoCoder", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+)
+
+
+async def _run_turn(ws: WebSession, content: str) -> None:
+    try:
+        async with _TURN_LOCK:
+            app = await ws.ensure_started()
+
+            def on_event(ev: AgentEvent) -> None:
+                ws.publish(ev)
+
+            await app.run_turn(content, on_event=on_event)
+    except Exception as e:
+        ws.publish(AgentEvent.error("", f"运行时异常: {e}"))
+    finally:
+        try:
+            ws.publish(AgentEvent.status_update("", _build_state(ws)))
+        except Exception:
+            pass
+
+
+# ── REST ─────────────────────────────────────────────────
+@app.get("/api/health")
+async def health():
+    return {"ok": True, "sessions": len(SESSIONS)}
+
+
+@app.get("/api/state")
+async def state(sid: Optional[str] = None):
+    if sid:
+        ws = _get(sid)
+        return _build_state(ws) if ws else JSONResponse({"error": "会话不存在"}, status_code=404)
+    # 默认返回最近会话的状态
+    if not SESSIONS:
+        return {}
+    latest = sorted(SESSIONS.values(), key=lambda s: s.created_at, reverse=True)[0]
+    return _build_state(latest)
+
+
+@app.get("/api/sessions")
+async def list_sessions():
+    return [ws.to_meta() for ws in
+            sorted(SESSIONS.values(), key=lambda s: s.created_at, reverse=True)]
+
+
+@app.post("/api/sessions")
+async def create_session(payload: dict = None):
+    title = (payload or {}).get("title") or "新会话"
+    ws = _new_session(title)
+    return ws.to_meta()
+
+
+@app.delete("/api/sessions/{sid}")
+async def delete_session(sid: str):
+    ws = _get(sid)
+    if ws is None:
+        return JSONResponse({"error": "会话不存在"}, status_code=404)
+    if ws.task and not ws.task.done():
+        if ws.app:
+            await ws.app.abort()
+    if ws.app:
+        await ws.app.stop()
+    del SESSIONS[sid]
+    return {"ok": True}
+
+
+@app.post("/api/sessions/{sid}/messages")
+async def send_message(sid: str, payload: dict):
+    ws = _get(sid)
+    if ws is None:
+        return JSONResponse({"error": "会话不存在"}, status_code=404)
+    content = (payload or {}).get("content", "").strip()
+    if not content:
+        return JSONResponse({"error": "消息为空"}, status_code=400)
+    if ws.task and not ws.task.done():
+        return JSONResponse({"error": "当前 turn 进行中，请等待或中断"}, status_code=409)
+
+    ws.task = asyncio.create_task(_run_turn(ws, content))
+    return {"ok": True}
+
+
+@app.post("/api/sessions/{sid}/interrupt")
+async def interrupt(sid: str):
+    ws = _get(sid)
+    if ws and ws.app:
+        await ws.app.abort()
+    return {"ok": True}
+
+
+@app.post("/api/sessions/{sid}/title")
+async def rename_session(sid: str, payload: dict):
+    ws = _get(sid)
+    if ws:
+        ws.title = (payload or {}).get("content", "").strip() or ws.title
+    return {"ok": True}
+
+
+@app.post("/api/sessions/{sid}/model")
+async def set_model(sid: str, payload: dict):
+    ws = _get(sid)
+    if not ws or not ws.app:
+        return JSONResponse({"error": "会话未启动"}, status_code=409)
+    ok, msg = await ws.app.set_model(
+        model=payload.get("model"),
+        architect=payload.get("architect_model"),
+        coder=payload.get("coder_model"),
+    )
+    return {"ok": ok, "message": msg}
+
+
+@app.post("/api/sessions/{sid}/sandbox")
+async def set_sandbox(sid: str, payload: dict):
+    ws = _get(sid)
+    if not ws or not ws.app:
+        return JSONResponse({"error": "会话未启动"}, status_code=409)
+    ok, msg = await ws.app.set_sandbox(payload.get("mode", "workspace_write"))
+    return {"ok": ok, "message": msg}
+
+
+@app.post("/api/sessions/{sid}/workspace")
+async def set_workspace(sid: str, payload: dict):
+    ws = _get(sid)
+    if not ws or not ws.app:
+        return JSONResponse({"error": "会话未启动"}, status_code=409)
+    ok, msg = await ws.app.set_workspace(payload.get("path", ""))
+    return {"ok": ok, "message": msg}
+
+
+# ── SSE ──────────────────────────────────────────────────
+@app.get("/api/sessions/{sid}/events")
+async def event_stream(sid: str, request: Request):
+    ws = _get(sid)
+    if ws is None:
+        return JSONResponse({"error": "会话不存在"}, status_code=404)
+
+    q = ws.subscribe()
+
+    async def gen():
+        for h in ws.history:
+            yield f"event: {h['type']}\ndata: {json.dumps(h, ensure_ascii=False, default=str)}\n\n"
+        yield f"event: ready\ndata: {'{\"ok\":true}'}\n\n"
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15)
+                    yield ev.to_sse()
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+        finally:
+            ws.unsubscribe(q)
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ── 工作区文件 ───────────────────────────────────────────
+def _safe_workspace_path(ws: WebSession, rel: str) -> Optional[Path]:
+    if ws.app is None:
+        return None
+    base = ws.app.workspace
+    try:
+        target = (base / rel).resolve()
+        target.relative_to(base.resolve())
+        return target
+    except (ValueError, OSError):
+        return None
+
+
+@app.get("/api/files")
+async def list_files(sid: str, path: str = "."):
+    ws = _get(sid)
+    target = _safe_workspace_path(ws, path) if ws else None
+    if target is None:
+        return {"error": "会话未启动或路径越界"}
+    if not target.exists():
+        return {"error": "不存在"}
+    if target.is_file():
+        return {"file": path, "content": target.read_text(encoding="utf-8", errors="replace")}
+    items = []
+    for p in sorted(target.iterdir()):
+        if p.name.startswith("."):
+            continue
+        try:
+            items.append({"name": p.name, "dir": p.is_dir(),
+                          "size": p.stat().st_size if p.is_file() else 0})
+        except OSError:
+            continue
+    return {"path": path, "items": items}
+
+
+@app.get("/api/file")
+async def read_file(sid: str, path: str):
+    ws = _get(sid)
+    target = _safe_workspace_path(ws, path) if ws else None
+    if target is None or not target.is_file():
+        return JSONResponse({"error": "文件不存在或越界"}, status_code=404)
+    return {"path": path, "content": target.read_text(encoding="utf-8", errors="replace")}
+
+
+# ── 记忆 ─────────────────────────────────────────────────
+@app.get("/api/memories")
+async def memories(sid: str, path: str = ""):
+    ws = _get(sid)
+    if ws is None or ws.app is None:
+        return {"items": []}
+    base = ws.app.engine.workspace / ".autocoder" / "memories"
+    try:
+        target = (base / path).resolve()
+        target.relative_to(base.resolve())
+    except (ValueError, OSError):
+        return {"error": "路径越界"}
+    if not target.exists():
+        return {"items": []}
+    if target.is_file():
+        return {"file": path, "content": target.read_text(encoding="utf-8", errors="replace")}
+    items = []
+    for p in sorted(target.iterdir()):
+        if p.name in (".git", ".gitkeep"):
+            continue
+        items.append({"name": p.name, "dir": p.is_dir()})
+    return {"path": path, "items": items}
+
+
+@app.get("/api/memory_summary")
+async def memory_summary(sid: Optional[str] = None):
+    ws = _get(sid) if sid else None
+    if ws is None or ws.app is None:
+        return {"summary": ""}
+    return {"summary": ws.app.memory_summary()}
+
+
+# ── 生产静态托管（可选）──────────────────────────────────
+WEB_DIST = ROOT / "client" / "web" / "dist"
+if WEB_DIST.exists():
+    assets = WEB_DIST / "assets"
+    if assets.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
+
+    @app.get("/")
+    def index():
+        return FileResponse(str(WEB_DIST / "index.html"))

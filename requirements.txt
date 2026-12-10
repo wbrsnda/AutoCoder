@@ -7,6 +7,9 @@ rich
 duckduckgo-search
 tiktoken
 PyYAML>=6.0
+# Web 客户端后端（client/server）
+fastapi>=0.115
+uvicorn>=0.30
 # 统一入口的可选增强：TTY 下的历史/可编辑输入；Windows 传统控制台 ANSI 兼容
 prompt_toolkit>=3.0
 colorama>=0.4.6; sys_platform == "win32"

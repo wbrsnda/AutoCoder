@@ -25,6 +25,7 @@
 | **Token 管理** | 32K 上下文窗口，70% 软压缩 / 85% 硬限制 |
 | **15 条安全规则** | rm -rf 拦截 / eval/pickle/subprocess 注入检测 / 硬编码密钥警告 |
 | **三级沙箱** | read_only / workspace_write / full_access |
+| **Web 客户端** | FastAPI + SSE + React/Vite：会话列表 / 角色化消息流 / 工具卡片 / Token 与文件面板，与 CLI 共用同一入口与事件协议 |
 
 ---
 
@@ -191,6 +192,55 @@ autocoder --doctor                          # 环境 + 终端能力 + 依赖，�
 > 说明：`--continue` / `--resume` 恢复的是**对话连续性与会话日志**（压缩成
 > 一段 SystemRuntime 上下文注入首轮）；LangGraph 目前用进程内 `MemorySaver`，
 > 工具缓存 / checkpointer 不跨进程恢复。
+
+---
+
+## 🌐 Web 客户端
+
+基于 **FastAPI + SSE + React/Vite** 的浏览器界面，与 CLI 共用同一套 `AutoCoderApp`
+（会话持久化、模型 / 沙箱热切换、事件协议完全一致）。
+
+### 启动
+
+```bash
+# 生产模式：构建前端 + FastAPI 单端口（8000）同时托管 UI 与 API
+./bin/autocoder-web
+bin\autocoder-web.cmd            # Windows
+PORT=9000 ./bin/autocoder-web    # 自定义端口
+
+# 开发模式：后端热重载 + 前端 Vite HMR（两个终端）
+./bin/autocoder-web --reload --no-build
+cd client/web && npm run dev     # 访问 http://localhost:5173
+```
+
+浏览器打开 http://localhost:8000 即可使用。
+
+### 界面
+
+- **左侧**：会话列表（新建 / 切换 / 删除）
+- **中间**：角色化消息流（🏛️ Architect / 💻 Coder / 📋 Report）；工具调用卡片可折叠，
+  展示参数、结果、耗时与拦截状态
+- **顶部**：阶段指示（规划 → 委派 → 执行 → 审查）与当前模型
+- **右侧**：Token 进度 / 上下文统计 / 工作区文件浏览 / 长期记忆
+- **底部**：输入框（Enter 发送），运行中可「停止」中断当前 turn
+
+### 架构
+
+```
+React (Vite)  ──HTTP/SSE──>  FastAPI (client/server)
+                              │  每个会话一个 AutoCoderApp（懒启动）
+                              ▼
+                          cli/app.AutoCoderApp        ← 统一入口层
+                              │
+                              ▼
+                          runtime/engine.AgentEngine  ← 通用运行时
+                              │  结构化事件流 runtime/events.AgentEvent
+                              ▼
+                          LangGraph 状态机 + MCP Server
+```
+
+SSE 事件与 CLI 的 `--output-format stream-json` 同源（`runtime.events.AgentEvent`），
+前端刷新后通过事件回放恢复上下文；后端 API 亦可被任意第三方客户端复用。
 
 ---
 
