@@ -36,6 +36,7 @@ from autocoder.cli.app import AutoCoderApp
 from autocoder.cli.args import Options
 from autocoder.cli.console import Console, detect_capabilities
 from autocoder.cli.events import CliEvent
+from autocoder.store.trace import TraceStore
 
 
 def _ev_dict(ev) -> dict:
@@ -70,6 +71,7 @@ class WebSession:
     subscribers: list = field(default_factory=list)  # 每条 SSE 连接一个 Queue
     task: Optional[asyncio.Task] = None
     started: bool = False
+    trace_store: Optional[TraceStore] = None
 
     async def ensure_started(self) -> AutoCoderApp:
         if self.started and self.app is not None:
@@ -80,6 +82,12 @@ class WebSession:
         app = AutoCoderApp(opts, Console(caps), caps)
         await app.start()
         self.app = app
+        try:
+            self.trace_store = TraceStore(
+                Path(app.engine.workspace) / ".autocoder" / "traces"
+            )
+        except Exception:
+            self.trace_store = None
         self.started = True
         return app
 
@@ -173,6 +181,12 @@ async def _run_turn(ws: WebSession, content: str) -> None:
 
         def on_event(ev) -> None:
             ws.publish(ev)
+            if ws.trace_store is not None:
+                try:
+                    from autocoder.runtime.runtime import event_to_dict
+                    ws.trace_store.append(ws.id, event_to_dict(ev))
+                except Exception:
+                    pass
 
         result = await app.run_turn(content, on_event=on_event)
         print(f"[turn] {ws.id} status={result.status} error={result.error!r}", flush=True)
@@ -393,6 +407,18 @@ async def memories(sid: str, path: str = ""):
             continue
         items.append({"name": p.name, "dir": p.is_dir()})
     return {"path": path, "items": items}
+
+
+@app.get("/api/sessions/{sid}/trace")
+async def session_trace(sid: str):
+    ws = _get(sid)
+    if ws is None or ws.trace_store is None:
+        return {"session_id": sid, "events": [], "stats": {"events": 0, "by_type": {}}}
+    return {
+        "session_id": sid,
+        "events": ws.trace_store.read(sid),
+        "stats": ws.trace_store.stats(sid),
+    }
 
 
 @app.get("/api/memory_summary")
