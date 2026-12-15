@@ -110,3 +110,179 @@ class LoopResult:
     @property
     def ok(self) -> bool:
         return self.status == "completed" and self.error is None
+
+
+class AgentLoop:
+    """通用工具调用循环：Observe → Plan(LLM) → Act(Tool) → Verify/Reflect。
+
+    与具体 UI / LangGraph 无关：只依赖 `LLMProvider`、`ToolRegistry`、
+    `LoopPolicy`（预算）与可选的 `PolicyEngine`（审批门禁）。
+    每次工具执行都会写入 `LoopResult.trace`，便于回放 / 评测。
+    """
+
+    def __init__(
+        self,
+        provider,
+        registry=None,
+        policy=None,
+        loop_policy: Optional[LoopPolicy] = None,
+        tool_ctx=None,
+        timeout_s: Optional[float] = None,
+        on_event=None,
+    ) -> None:
+        self.provider = provider
+        self.registry = registry
+        self.policy = policy
+        self.loop_policy = loop_policy or LoopPolicy()
+        self.tool_ctx = tool_ctx
+        self.timeout_s = timeout_s or self.loop_policy.timeout_s
+        self.on_event = on_event
+
+    def _emit(self, etype: str, **payload) -> None:
+        if self.on_event is None:
+            return
+        try:
+            self.on_event({"type": etype, "payload": payload})
+        except Exception:
+            pass
+
+    async def run(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        messages: Optional[List[Any]] = None,
+        thread_id: str = "",
+    ) -> LoopResult:
+        import asyncio
+
+        from langchain_core.messages import (
+            AIMessage, HumanMessage, SystemMessage, ToolMessage,
+        )
+
+        from autocoder.core.tools import ToolContext, ToolErrorKind, ToolResult
+
+        t0 = time.time()
+        state = LoopState(session_id=thread_id)
+        convo: List[Any] = list(messages or [])
+        if system:
+            convo.insert(0, SystemMessage(content=system))
+        convo.append(HumanMessage(content=prompt))
+        trace: List[StepRecord] = []
+        ctx = self.tool_ctx or ToolContext()
+
+        def _result(status: str, message: str = "", error: Optional[str] = None) -> LoopResult:
+            return LoopResult(
+                status=status, message=message, steps=state.step,
+                tool_calls=state.tool_calls, input_tokens=state.input_tokens,
+                output_tokens=state.output_tokens,
+                duration_ms=int((time.time() - t0) * 1000),
+                trace=trace, error=error,
+            )
+
+        self._emit("loop_started", thread_id=thread_id, prompt=prompt)
+
+        while True:
+            reason = self.loop_policy.exhausted(state)
+            if reason:
+                self._emit("loop_failed", error=reason)
+                return _result("failed", error=f"预算耗尽：{reason}")
+
+            state.step += 1
+            state.phase = LoopPhase.PLAN.value
+            try:
+                comp = await asyncio.wait_for(
+                    self.provider.ainvoke(convo), timeout=self.timeout_s
+                )
+            except asyncio.TimeoutError:
+                return _result("failed", error=f"LLM 调用超时（{self.timeout_s}s）")
+            except Exception as exc:  # noqa: BLE001
+                return _result("failed", error=f"{type(exc).__name__}: {exc}")
+
+            state.input_tokens += int(getattr(comp, "input_tokens", 0) or 0)
+            state.output_tokens += int(getattr(comp, "output_tokens", 0) or 0)
+            state.messages = convo
+
+            tool_calls = self._extract_calls(comp)
+            if not tool_calls:
+                state.phase = LoopPhase.DONE.value
+                state.status = "completed"
+                self._emit("loop_completed", message=str(comp.content or ""))
+                return _result("completed", message=str(comp.content or ""))
+
+            state.phase = LoopPhase.ACT.value
+            convo.append(AIMessage(
+                content=str(getattr(comp, "content", "") or ""),
+                tool_calls=[
+                    {"name": tc["name"], "args": tc["args"], "id": tc["id"]}
+                    for tc in tool_calls
+                ],
+            ))
+
+            for tc in tool_calls:
+                name, args, call_id = tc["name"], tc["args"], tc["id"]
+                call_t0 = time.time()
+                result = await self._run_tool(name, args, ctx, ToolResult, ToolErrorKind)
+                state.tool_calls += 1
+                duration_ms = (time.time() - call_t0) * 1000
+                trace.append(StepRecord(
+                    index=state.tool_calls, phase=LoopPhase.ACT.value,
+                    tool_name=name, tool_args=args,
+                    tool_result=result.content[:2000], success=result.success,
+                    duration_ms=duration_ms,
+                ))
+                self._emit(
+                    "tool_call_finished", tool_name=name, args=args,
+                    success=result.success, content=result.content[:2000],
+                    duration_ms=duration_ms, tool_call_id=call_id,
+                )
+                content = result.content if result.success else (
+                    result.content or result.error or "工具执行失败"
+                )
+                convo.append(ToolMessage(
+                    content=str(content), tool_call_id=call_id, name=name,
+                ))
+
+    @staticmethod
+    def _extract_calls(comp) -> List[dict]:
+        calls = getattr(comp, "tool_calls", None)
+        if calls:
+            out = []
+            for i, tc in enumerate(calls):
+                if not isinstance(tc, dict):
+                    continue
+                out.append({
+                    "name": str(tc.get("name") or ""),
+                    "args": tc.get("args") if isinstance(tc.get("args"), dict) else {},
+                    "id": str(tc.get("id") or f"call_{i}"),
+                })
+            return out
+        from autocoder.core.providers import _extract_tool_calls
+        return _extract_tool_calls(getattr(comp, "raw", None))
+
+    async def _run_tool(self, name: str, args: dict, ctx, ToolResult, ToolErrorKind):
+        import asyncio
+
+        if self.registry is None or not self.registry.has(name):
+            return ToolResult.fail(
+                f"Error: 未注册的工具 {name}", ToolErrorKind.NOT_FOUND
+            )
+        if self.policy is not None:
+            decision = await self.policy.check(name, args)
+            if not decision.allowed:
+                return ToolResult.fail(
+                    f"Error: 安全策略拦截：{decision.reason}",
+                    ToolErrorKind.PERMISSION,
+                )
+        try:
+            return await asyncio.wait_for(
+                self.registry.get(name).run(args, ctx), timeout=ctx.timeout_s
+            )
+        except asyncio.TimeoutError:
+            return ToolResult.fail(
+                f"Error: 工具执行超时（{ctx.timeout_s}s）", ToolErrorKind.TIMEOUT
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult.fail(
+                f"{type(exc).__name__}: {exc}", ToolErrorKind.EXECUTION
+            )

@@ -85,6 +85,7 @@ class Options:
     quiet: bool = False
     version: bool = False
     doctor: bool = False
+    eval_file: Optional[str] = None
 
     no_color: bool = False
     force_color: bool = False
@@ -164,6 +165,8 @@ def build_parser() -> argparse.ArgumentParser:
     misc = parser.add_argument_group("显示与终端")
     misc.add_argument("--version", action="store_true", help="显示版本并退出")
     misc.add_argument("--doctor", action="store_true", help="环境与终端能力自检并退出")
+    misc.add_argument("--eval", dest="eval_file", metavar="FILE",
+                      help="批量评测：运行 JSON/JSONL 用例并输出成功率/步数/耗时报告")
     misc.add_argument("-v", "--verbose", action="store_true", help="输出详细诊断")
     misc.add_argument("-q", "--quiet", action="store_true", help="尽量减少非必要输出")
     misc.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色")
@@ -283,6 +286,7 @@ def resolve(argv: list[str] | None, caps: TerminalCapabilities) -> Options:
         force_color=args.force_color,
         ascii_only=args.ascii_only,
         simple_input=args.simple_input or bool(os.getenv("AUTOCODER_SIMPLE_INPUT")),
+        eval_file=args.eval_file,
     )
 
     if opts.version:
@@ -293,6 +297,9 @@ def resolve(argv: list[str] | None, caps: TerminalCapabilities) -> Options:
         return opts
     if opts.list_sessions:
         opts.mode = "list_sessions"
+        return opts
+    if opts.eval_file:
+        opts.mode = "eval"
         return opts
 
     # ── 模式判定：非 TTY / 结构化输出 / -p 都会进入 headless ──

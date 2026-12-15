@@ -125,6 +125,9 @@ class CliAgentEngine:
         self.mem_workspace: Optional[MemoryWorkspace] = None
         self.mem_recorder: Optional[MemoryRecorder] = None
         self.mem_consolidator: Optional[MemoryConsolidator] = None
+        self.tool_registry = None          # core.ToolRegistry（MCP + 外部 MCP 工具）
+        self.schedule = None               # store.schedule.Scheduler（持久化定时任务）
+        self._external_mcp: list = []
 
     # ── 生命周期 ─────────────────────────────────────────────
     async def start(self) -> None:
@@ -158,6 +161,32 @@ class CliAgentEngine:
         await session.initialize()
         mcp_tools = await create_mcp_tools(session)
 
+        # 外部 MCP Server（可选）：<workspace>/.autocoder/mcp.json 或 AUTOCODER_MCP_CONFIG
+        try:
+            from autocoder.store.mcp_client import (
+                MCPClient, MCPToolAdapter, load_mcp_config, to_langchain_tool,
+            )
+            mcp_cfg = (os.getenv("AUTOCODER_MCP_CONFIG")
+                       or str(self.workspace / ".autocoder" / "mcp.json"))
+            for cfg in load_mcp_config(mcp_cfg):
+                try:
+                    client = MCPClient(
+                        cfg["command"], cfg["args"], env=cfg.get("env"),
+                        name=cfg["name"],
+                    )
+                    await client.connect()
+                    self._external_mcp.append(client)
+                    for info in await client.list_tools():
+                        adapter = MCPToolAdapter(client, info)
+                        mcp_tools.append(to_langchain_tool(adapter))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"⚠️ 外部 MCP 连接失败（{cfg.get('name')}）: {exc}")
+        except Exception:
+            pass
+
+        from autocoder.core.adapters import build_registry
+        self.tool_registry = build_registry(mcp_tools)
+
         hook_engine = HookEngine()
         hooks_json = root / "plugins" / "hooks.json"
         if hooks_json.is_file():
@@ -177,6 +206,8 @@ class CliAgentEngine:
 
         audit_logger = AuditLogger(log_dir=self.workspace / ".autocoder" / "audit")
         permission_policy = PermissionPolicy.from_sandbox_mode(self.sandbox)
+        from autocoder.core.snapshot import SnapshotStore
+        self.snapshot_store = SnapshotStore(self.workspace)
         common = dict(api_key=Config.LLM_API_KEY, base_url=Config.LLM_BASE_URL)
 
         def _llm(model: str, temperature: float, with_callback: bool) -> ChatOpenAI:
@@ -218,6 +249,7 @@ class CliAgentEngine:
             permission_policy=permission_policy,
             policy_guard=self.policy_guard,
             approval_callback=self.approval_callback,
+            snapshot_store=self.snapshot_store,
         )
 
         self._event_bus = EventBus(handler=self._on_lifecycle_event)
@@ -227,15 +259,61 @@ class CliAgentEngine:
             event_bus=self._event_bus,
         )
         self._scheduler = TaskScheduler(self._session_ctx)
+
+        # 持久化定时任务（可选）：<workspace>/.autocoder/schedules.json
+        try:
+            from autocoder.store.schedule import Scheduler
+            self.schedule = Scheduler(
+                storage_path=self.workspace / ".autocoder" / "schedules.json"
+            )
+            self.schedule.register_handler("agent_turn", self._scheduled_turn)
+            self.schedule.load()
+            await self.schedule.start()
+        except Exception:
+            self.schedule = None
         self._started = True
 
     async def stop(self) -> None:
+        if self.schedule is not None:
+            try:
+                await self.schedule.stop()
+            except Exception:
+                pass
+            self.schedule = None
+        for client in self._external_mcp:
+            try:
+                await client.close()
+            except Exception:
+                pass
+        self._external_mcp = []
         if self._stack is not None:
             try:
                 await self._stack.aclose()
             finally:
                 self._stack = None
         self._started = False
+
+    # ── 后台定时任务 ─────────────────────────────────────────
+    async def _scheduled_turn(self, prompt: str = "") -> None:
+        if not prompt:
+            return
+        if self._scheduler is not None and self._scheduler._active is not None:
+            return  # 有活跃 turn 时跳过本次触发，避免打断用户对话
+        async for _ in self.stream_turn(prompt, thread_id="schedule"):
+            pass
+
+    def add_schedule(self, spec: str, prompt: str, name: str = "") -> Optional[str]:
+        """添加定时任务：按 spec（如 ``@every 30m`` / ``*/5 * * * *``）执行 prompt。"""
+        if self.schedule is None:
+            return None
+        import uuid as _uuid
+        name = name or f"turn-{_uuid.uuid4().hex[:6]}"
+        self.schedule.register_handler("agent_turn", self._scheduled_turn)
+        return self.schedule.every(spec, self._scheduled_turn, name=name,
+                                   handler="agent_turn", prompt=prompt)
+
+    def list_schedules(self) -> list:
+        return self.schedule.list() if self.schedule is not None else []
 
     async def interrupt(self) -> None:
         if self._scheduler is not None:

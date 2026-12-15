@@ -26,6 +26,8 @@
 | **15 条安全规则** | rm -rf 拦截 / eval/pickle/subprocess 注入检测 / 硬编码密钥警告 |
 | **三级沙箱** | read_only / workspace_write / full_access |
 | **Web 客户端** | FastAPI + SSE + React/Vite：会话列表 / 角色化消息流 / 工具卡片 / Token 与文件面板，与 CLI 共用同一入口与事件协议 |
+| **审批门禁 / 快照回滚** | 删除文件与危险命令需审批（CLI 交互 y/N、Web 弹窗）；写操作前自动快照，可一键回滚 |
+| **可插拔内核 / 评测** | `core/` 通用 AgentLoop、SandboxExecutor、Policy、外部 MCP Client、定时任务与 `--eval` 评测报告 |
 
 ---
 
@@ -148,7 +150,22 @@ autocoder --no-session-persistence -p "临时任务"
 
 # 自检
 autocoder --doctor                          # 环境 + 终端能力 + 依赖，不连 LLM
+
+# 批量评测（JSON / JSONL 用例，输出成功率 / 步数 / 耗时）
+autocoder --eval cases.json
 ```
+
+### 扩展配置（可选）
+
+- **审批**：默认对 `mcp_delete_file` 与危险 bash（`rm -rf` 等）要求确认；非交互
+  环境（`-p` / CI）无审批通道时 fail-closed 拒绝。
+- **外部 MCP**：在 `<workspace>/.autocoder/mcp.json` 配置
+  `{"servers": {"name": {"command": "...", "args": [...], "env": {...}}}}`，引擎启动时
+  自动连接并把其工具并入工具集（也可用环境变量 `AUTOCODER_MCP_CONFIG` 指定路径）。
+- **定时任务**：`CliAgentEngine.add_schedule(spec, prompt)` 支持 `@every 30m`、
+  `*/5 * * * *` 等，持久化到 `.autocoder/schedules.json` 并随引擎启动恢复。
+- **快照 / 轨迹**：Web 右侧面板可手动打快照/回滚，写操作前也会自动快照；
+  `/api/sessions/{sid}/trace`、`/trace/replay`、`/trace/export`、`/trace/fork` 提供轨迹查询、导出与 Fork。
 
 ### 输出格式与退出码
 

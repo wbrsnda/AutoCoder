@@ -37,20 +37,10 @@ from autocoder.cli.args import Options
 from autocoder.cli.console import Console, detect_capabilities
 from autocoder.cli.events import CliEvent
 from autocoder.store.trace import TraceStore
-from autocoder.core.policy import PolicyEngine, PolicyRule, Decision
+from autocoder.core.policy import (
+    DEFAULT_APPROVAL_RULES as APPROVAL_RULES, Decision, PolicyEngine, PolicyRule,
+)
 from autocoder.core.snapshot import SnapshotStore
-
-
-# 需要用户确认的规则（Phase 2 审批门禁）
-APPROVAL_RULES = [
-    PolicyRule(name="confirm-delete", level=Decision.CONFIRM,
-               tool="mcp_delete_file", message="删除文件前需确认"),
-    PolicyRule(name="confirm-dangerous-bash", level=Decision.CONFIRM,
-               tool="mcp_execute_bash",
-               conditions=[{"field": "command", "operator": "regex_match",
-                            "pattern": r"rm\s+-rf|mkfs|format\s+[A-Za-z]:|dd\s+if="}],
-               message="检测到危险命令，需确认"),
-]
 
 
 def _ev_dict(ev) -> dict:
@@ -470,6 +460,45 @@ async def session_trace(sid: str):
         "events": ws.trace_store.read(sid),
         "stats": ws.trace_store.stats(sid),
     }
+
+
+@app.get("/api/sessions/{sid}/trace/replay")
+async def session_trace_replay(sid: str, up_to_seq: Optional[int] = None):
+    ws = _get(sid)
+    if ws is None or ws.trace_store is None:
+        return {"session_id": sid, "events": []}
+    events = ws.trace_store.read(sid)
+    if up_to_seq is not None:
+        events = [e for e in events if e.get("seq", 0) <= up_to_seq]
+    return {"session_id": sid, "events": events, "stats": ws.trace_store.stats(sid)}
+
+
+@app.get("/api/sessions/{sid}/trace/export")
+async def session_trace_export(sid: str):
+    ws = _get(sid)
+    if ws is None or ws.trace_store is None:
+        return JSONResponse({"error": "会话未启动或暂无轨迹"}, status_code=404)
+    text = ws.trace_store.export(sid)
+    return JSONResponse({
+        "session_id": sid,
+        "format": "json",
+        "content": text,
+    })
+
+
+@app.post("/api/sessions/{sid}/trace/fork")
+async def session_trace_fork(sid: str, payload: dict = None):
+    ws = _get(sid)
+    if ws is None or ws.trace_store is None:
+        return JSONResponse({"error": "会话未启动或暂无轨迹"}, status_code=404)
+    payload = payload or {}
+    new_id = str(payload.get("new_session_id") or f"{sid}-fork-{uuid.uuid4().hex[:6]}")
+    up_to = payload.get("up_to_seq")
+    try:
+        copied = ws.trace_store.fork(sid, new_id, up_to_seq=up_to)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return {"ok": True, "session_id": new_id, "copied": copied}
 
 
 def _snapshot_store(ws: WebSession) -> Optional[SnapshotStore]:

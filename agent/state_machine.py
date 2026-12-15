@@ -220,6 +220,7 @@ def build_graph(
     verbose: bool = True,
     policy_guard=None,
     approval_callback=None,
+    snapshot_store=None,
 ):
     if hook_engine is None:
         hook_engine = HookEngine()
@@ -285,6 +286,7 @@ def build_graph(
         read_summarizer=_read_summarizer,
         policy_guard=policy_guard,
         approval_callback=approval_callback,
+        snapshot_store=snapshot_store,
     )
     gateway = ContextGateway(all_tools)
     planner_guard = PlannerGuard(
@@ -397,8 +399,22 @@ def build_graph(
                 project_ctx += mem_frag
 
         sys_content = ARCHITECT_SYSTEM.replace("__PROJECT_CONTEXT__", project_ctx)
+        # Skills 渐进披露：系统提示只放元数据索引（省 token），命中后才注入正文
+        try:
+            from autocoder.skills import skills_index_prompt
+            skills_index = skills_index_prompt()
+        except Exception:
+            skills_index = ""
+        if skills_index:
+            sys_content += (
+                "\n\n[SKILLS INDEX] (name + description only; full instructions are "
+                "loaded automatically when triggered)\n" + skills_index
+            )
         if skill:
-            sys_content += "\n\n[SKILL ACTIVATED]:\n" + "\n".join(skill["steps"])
+            skill_steps = skill.get("steps") or [skill.get("body", "")]
+            sys_content += "\n\n[SKILL ACTIVATED]:\n" + "\n".join(
+                s for s in skill_steps if s
+            )
 
         clean = [m for m in prompt_msgs if not isinstance(m, SystemMessage)]
         msgs = [SystemMessage(content=sys_content)] + clean

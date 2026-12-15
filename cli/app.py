@@ -15,6 +15,7 @@ CLI 侧的应用适配层。
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import time
@@ -439,4 +440,23 @@ class AutoCoderApp:
         return checks
 
 
-__all__ = ["AutoCoderApp", "TurnResult"]
+def make_cli_approval_callback(console: Console, options: Options):
+    """构造 CLI 审批回调：交互终端询问 y/N，非交互环境 fail-closed。"""
+    async def _approve(req) -> bool:
+        console.warn(
+            f"[审批] 工具 {req.tool_name} 请求执行（规则 {req.rule}）：{req.reason}",
+            stream="stderr",
+        )
+        console.warn(f"[审批] 参数：{req.args}", stream="stderr")
+        if options.is_headless or not getattr(console.caps, "stdin_is_tty", False):
+            console.warn("[审批] 非交互环境无审批通道，已拒绝（fail-closed）", stream="stderr")
+            return False
+        try:
+            answer = await asyncio.to_thread(input, "允许执行？[y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return answer.strip().lower() in ("y", "yes", "是")
+    return _approve
+
+
+__all__ = ["AutoCoderApp", "TurnResult", "make_cli_approval_callback"]

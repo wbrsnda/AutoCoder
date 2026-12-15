@@ -21,10 +21,12 @@ class Snapshot:
     created_at: float
     workspace: str
     files: Dict[str, str] = field(default_factory=dict)   # rel_path -> sha1
+    missing: List[str] = field(default_factory=list)      # 快照时尚不存在的路径
 
     def to_dict(self) -> dict:
         return {"id": self.id, "label": self.label, "created_at": self.created_at,
-                "workspace": self.workspace, "files": self.files}
+                "workspace": self.workspace, "files": self.files,
+                "missing": self.missing}
 
 
 class SnapshotStore:
@@ -56,20 +58,25 @@ class SnapshotStore:
         dest = self._snap_dir(sid)
         dest.mkdir(parents=True, exist_ok=True)
         files: Dict[str, str] = {}
+        missing: List[str] = []
         for rel in paths:
             src = (self.workspace / rel).resolve()
             try:
                 src.relative_to(self.workspace.resolve())
             except ValueError:
                 continue
+            rel_norm = rel.replace("\\", "/")
             if not src.is_file():
+                if rel_norm not in missing:
+                    missing.append(rel_norm)
                 continue
             data = src.read_bytes()
             sha = hashlib.sha1(data).hexdigest()
             (dest / sha).write_bytes(data)
-            files[rel.replace("\\", "/")] = sha
+            files[rel_norm] = sha
         snap = Snapshot(id=sid, label=label, created_at=time.time(),
-                        workspace=str(self.workspace), files=files)
+                        workspace=str(self.workspace), files=files,
+                        missing=missing)
         index = self._load_index()
         index[sid] = snap.to_dict()
         self._save_index(index)
@@ -98,6 +105,19 @@ class SnapshotStore:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(blob, target)
             restored.append(rel)
+        # 快照时尚不存在的文件 → 回滚时删除新建的文件
+        for rel in entry.get("missing", []) or []:
+            target = (self.workspace / rel).resolve()
+            try:
+                target.relative_to(self.workspace.resolve())
+            except ValueError:
+                continue
+            if target.is_file():
+                try:
+                    target.unlink()
+                    restored.append(f"-{rel}")
+                except OSError:
+                    pass
         return restored
 
     def delete(self, sid: str) -> None:

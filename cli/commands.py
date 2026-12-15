@@ -247,11 +247,11 @@ def _memory(args: str, ctx: CommandContext) -> CommandResult:
 def _skills(args: str, ctx: CommandContext) -> CommandResult:
     try:
         from autocoder.skills import list_skills
-        names = list_skills()
+        names = [s.get("name", "") for s in list_skills()]
     except Exception as exc:
         return CommandResult(action="continue", immediate=True, message=f"读取技能失败：{exc}")
     return CommandResult(action="continue", immediate=True,
-                         message="已加载技能：" + (", ".join(map(str, names)) if names else "无"))
+                         message="已加载技能：" + (", ".join(names) if names else "无"))
 
 
 def _version(args: str, ctx: CommandContext) -> CommandResult:

@@ -76,3 +76,24 @@ class TraceStore:
         for e in events:
             types[e.get("type", "?")] = types.get(e.get("type", "?"), 0) + 1
         return {"session_id": session_id, "events": len(events), "by_type": types}
+
+    def sessions(self) -> List[str]:
+        """列出已有轨迹的会话 id。"""
+        if not self.root.is_dir():
+            return []
+        return sorted(p.stem for p in self.root.glob("*.jsonl"))
+
+    def export(self, session_id: str, path: Optional[Path] = None) -> str:
+        """导出轨迹为 JSON 文本（可选写入文件），返回导出内容。"""
+        payload = {
+            "session_id": session_id,
+            "exported_at": time.time(),
+            "stats": self.stats(session_id),
+            "events": self.read(session_id),
+        }
+        text = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+        if path is not None:
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        return text

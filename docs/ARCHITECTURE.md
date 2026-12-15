@@ -43,26 +43,52 @@
 ```
 autocoder/
 ├── core/            # 内核
-│   ├── loop.py          # Observe→Plan→Act→Verify→Reflect
-│   ├── harness.py       # 执行闭环
-│   ├── providers.py     # LLMProvider / Router / Failover
+│   ├── loop.py          # AgentLoop（Observe→Plan→Act→Verify→Reflect）+ 契约
+│   ├── adapters.py      # LangChain 工具 / Provider 适配
+│   ├── providers.py     # LLMProvider / Failover / tool_calls 提取
 │   ├── budget.py        # 预算
-│   ├── policy/          # hooks + approval
-│   ├── snapshot.py      # 快照回滚
-│   ├── tools/           # Tool 协议 + Registry + 内置工具
-│   └── sandbox/         # 沙箱执行器
-├── agents/          # architect / coder / subagent / registry
-├── runtime/         # engine（装配）+ runtime（门面）+ orchestrator
+│   ├── policy/          # hooks + approval（base.py 引擎、rules.py 默认规则）
+│   ├── snapshot.py      # 快照回滚（含新建文件回滚删除）
+│   ├── sandbox.py       # SandboxExecutor（workspace / local_restricted / container）
+│   └── tools.py         # Tool 协议 + Registry
+├── agents/          # architect / coder / subagent（支持工具循环）/ registry
+├── runtime/         # engine（装配）+ runtime（AgentRuntime 门面）+ orchestrator
 ├── store/           # events / sessions / memory / skills / schedule / trace / eval
 ├── cli/ client/ bin/
 ```
 
-## 5. 阶段路线
+## 5. 阶段路线（均已落地并接入主链路）
 
-- **Phase 1（MVP 闭环 + 可插拔接口）**：`core/` 接口骨架 + 现有 engine/state_machine 适配；`ToolRegistry` / `LLMProvider` / `Budget`；流式事件统一；CLI/Web 端到端；单测 + 集成测。
-- **Phase 2（记忆 / Skills / 安全回滚）**：分层上下文、持久记忆检索、Skills 渐进披露、审批门禁、快照回滚、轨迹回放与 Fork。
-- **Phase 3（多 Agent / 调度 / MCP）**：Subagent 角色与并行编排、外部 MCP Client、cron / 后台任务。
-- **Phase 4（可观测 / 评测）**：轨迹导出与可视化、评测 Harness（批量任务、成功率 / 步数 / 耗时统计）。
+- **Phase 1（MVP 闭环 + 可插拔接口）** ✅：`core/` 接口与 `AgentLoop`（可直接由
+  `LLMProvider + ToolRegistry + LoopPolicy + PolicyEngine` 驱动）；`AgentRuntime`
+  支持「通用 Loop」与「包装既有引擎」两种模式；`CliAgentEngine` 装配时构建
+  `ToolRegistry`；流式事件统一；CLI/Web 端到端。
+- **Phase 2（记忆 / Skills / 安全回滚）** ✅：Skills 渐进披露（系统提示只注入
+  元数据索引，命中后经 `SkillStore.load_body` 注入正文）；审批门禁（
+  `core/policy/rules.py` 默认规则，CLI 交互 y/N 审批、非交互 fail-closed，Web 弹窗
+  审批）；写类工具执行前由 `ToolInvoker` 自动打快照并可在 Web/CLI 回滚；轨迹落盘、
+  回放、导出与 Fork（`/trace/replay` `/trace/export` `/trace/fork`）。
+- **Phase 3（多 Agent / 调度 / MCP）** ✅：`SubagentRunner` 支持多步工具循环、
+  白名单与步数/超时限制；外部 MCP Client 通过 `<workspace>/.autocoder/mcp.json`
+  （或 `AUTOCODER_MCP_CONFIG`）接入引擎工具；`store.schedule.Scheduler` 支持
+  `@every` / `@delay` / `*/N` cron、持久化到 `.autocoder/schedules.json`，并由引擎
+  注册 `agent_turn` 处理函数。
+- **Phase 4（可观测 / 评测）** ✅：`TraceStore.export/sessions/fork`；`EvalRunner`
+  支持 `make_app_runner` 适配真实 `AutoCoderApp`、`load_cases` 读取 JSON/JSONL，
+  CLI 通过 `autocoder --eval <file>` 输出成功率 / 步数 / 耗时报告。
+
+## 7. 接入点一览
+
+| 能力 | 接入位置 |
+|------|----------|
+| 工具注册表 | `CliAgentEngine.tool_registry`（内置 MCP 15 工具 + 外部 MCP） |
+| 审批门禁 | `core/policy/rules.py` → CLI `runner._drive` / Web `WebSession.policy_engine` |
+| 自动快照 | `ToolInvoker._snapshot_targets` → `SnapshotStore.snapshot`（写操作前） |
+| 轨迹 | Web `_run_turn` 落盘到 `TraceStore`，`/trace*` 端点查询/导出/Fork |
+| 外部 MCP | `<workspace>/.autocoder/mcp.json` → `MCPClient` + `to_langchain_tool` |
+| 定时任务 | `CliAgentEngine.schedule`（`add_schedule` / `list_schedules`） |
+| 评测 | `autocoder --eval cases.json`（`store.eval.make_app_runner`） |
+| Skills | `skills/builtin.py` 经 `SkillStore` 索引 + 命中加载 |
 
 ## 6. 现状资产映射
 

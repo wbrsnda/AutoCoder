@@ -34,12 +34,16 @@ def _configure_windows_event_loop() -> None:
 
 
 async def _drive(opts: Options, console: Console, caps: TerminalCapabilities) -> int:
-    from autocoder.cli.app import AutoCoderApp
+    from autocoder.cli.app import AutoCoderApp, make_cli_approval_callback
     from autocoder.cli.headless import run_headless
     from autocoder.cli.input import InputReader
     from autocoder.cli.session import InteractiveSession
+    from autocoder.core.policy import default_policy_engine
 
-    async with AutoCoderApp(opts, console, caps) as app:
+    approval_cb = make_cli_approval_callback(console, opts)
+    policy = default_policy_engine(approval_callback=approval_cb)
+    async with AutoCoderApp(opts, console, caps, policy_guard=policy,
+                            approval_callback=approval_cb) as app:
         if opts.is_headless:
             return await run_headless(app, console, opts)
         reader = InputReader(console, caps, opts)
@@ -64,6 +68,32 @@ def _print_sessions(opts: Options, console: Console) -> int:
     if not records:
         console.emit_result("  （暂无，运行一次交互或 -p 任务后会创建）")
     return EXIT_OK
+
+
+async def _run_eval(opts: Options, console: Console, caps: TerminalCapabilities) -> int:
+    import json
+
+    from autocoder.cli.app import AutoCoderApp, make_cli_approval_callback
+    from autocoder.core.policy import default_policy_engine
+    from autocoder.store.eval import EvalRunner, load_cases, make_app_runner
+
+    try:
+        cases = load_cases(opts.eval_file)
+    except Exception as exc:  # noqa: BLE001
+        console.error(f"加载评测用例失败: {exc}")
+        return EXIT_USAGE
+    if not cases:
+        console.error("评测用例为空或格式不正确")
+        return EXIT_USAGE
+
+    approval_cb = make_cli_approval_callback(console, opts)
+    policy = default_policy_engine(approval_callback=approval_cb)
+    with console.progress_to_stderr():
+        async with AutoCoderApp(opts, console, caps, policy_guard=policy,
+                                approval_callback=approval_cb) as app:
+            report = await EvalRunner(make_app_runner(app)).run_suite(cases)
+    console.emit_raw(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n")
+    return EXIT_OK if report.failed == 0 else EXIT_ERROR
 
 
 def _print_doctor(opts: Options, console: Console, caps: TerminalCapabilities) -> int:
@@ -115,6 +145,8 @@ def run(argv: Optional[list[str]] = None) -> int:
             return _print_sessions(opts, console)
         if opts.mode == "doctor":
             return _print_doctor(opts, console, caps)
+        if opts.mode == "eval":
+            return asyncio.run(_run_eval(opts, console, caps))
 
         _configure_windows_event_loop()
         return asyncio.run(_drive(opts, console, caps))

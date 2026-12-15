@@ -1,29 +1,40 @@
-"""内置技能 + 磁盘技能加载。"""
+"""内置技能 + 磁盘技能加载（经 SkillStore 做渐进披露）。"""
+from __future__ import annotations
+
+from pathlib import Path
 from typing import Optional
+
 from autocoder.skills.loader import SkillLoader
 
-# ── 磁盘技能加载器 ──
+# ── 磁盘技能（渐进披露：索引只含元数据，命中后再加载正文）──
 _loader: Optional[SkillLoader] = None
+_store = None  # autocoder.store.skills.SkillStore（延迟导入避免循环依赖）
 _disk_skills: list[dict] = []
 
 
 def init_skills(skills_dir: str = None) -> None:
-    """启动时调用，加载磁盘技能。"""
-    global _loader, _disk_skills
+    """启动时调用，加载磁盘技能索引。"""
+    global _loader, _store, _disk_skills
+    from autocoder.store.skills import SkillStore
     if skills_dir is None:
-        from pathlib import Path
-        skills_dir = str(Path(__file__).parent.parent.parent / "skills")
-    _loader = SkillLoader(skills_dir)
-    _disk_skills = _loader.load_all()
+        skills_dir = str(Path(__file__).parent.parent / "skills")
+    _store = SkillStore(Path(skills_dir))
+    _loader = _store._loader
+    metas = _store.index(refresh=True)
+    _disk_skills = [
+        {"name": m.name, "description": m.description,
+         "triggers": list(m.triggers), "version": m.version,
+         "source": m.source}
+        for m in metas
+    ]
     if _disk_skills:
         names = [s["name"] for s in _disk_skills]
         print(f"📚 Skills: loaded {len(_disk_skills)} from {skills_dir}: {', '.join(names)}")
 
 
 def list_skills() -> list[dict]:
-    """返回所有技能（内置 + 磁盘）。"""
+    """返回所有技能（内置 + 磁盘索引元数据，不含正文）。"""
     result = []
-    # 内置技能
     for name, skill in BUILTIN_SKILLS.items():
         result.append({
             "name": name,
@@ -31,10 +42,29 @@ def list_skills() -> list[dict]:
             "triggers": skill.get("triggers", []),
             "body": "\n".join(skill.get("steps", [])),
         })
-    # 磁盘技能
     for skill in _disk_skills:
-        result.append(skill)
+        result.append(dict(skill))
     return result
+
+
+def skills_index_prompt() -> str:
+    """供系统提示使用的技能索引（仅 name/description/triggers，不含正文）。"""
+    lines = []
+    if _store is not None:
+        text = _store.index_prompt()
+        if text:
+            lines.append(text)
+    # 内置技能也给出元数据索引
+    builtin_lines = []
+    for name, skill in BUILTIN_SKILLS.items():
+        triggers = ", ".join(skill.get("triggers", [])[:6])
+        builtin_lines.append(
+            f"- {name}: {skill.get('description', '')}"
+            + (f" [triggers: {triggers}]" if triggers else "")
+        )
+    if builtin_lines:
+        lines.append("\n".join(builtin_lines))
+    return "\n".join(lines)
 
 
 # ── 内置技能 ──
@@ -75,13 +105,19 @@ BUILTIN_SKILLS = {
 
 
 def match_skill(user_message: str) -> Optional[dict]:
-    """检查用户消息是否匹配技能（磁盘优先，内置兜底）。"""
-    # 磁盘技能优先
-    if _loader:
-        match = _loader.match(user_message)
-        if match:
-            return match
-    # 内置技能兜底
+    """检查用户消息是否匹配技能（磁盘优先，内置兜底）。
+
+    磁盘技能只在命中时才通过 `SkillStore.load_body` 读取正文。
+    """
+    if _store is not None:
+        meta = _store.match(user_message)
+        if meta:
+            body = _store.load_body(meta.name)
+            return {
+                "name": meta.name,
+                "description": meta.description,
+                "steps": [body] if body else [meta.description],
+            }
     msg_lower = user_message.lower()
     for name, skill in BUILTIN_SKILLS.items():
         for trigger in skill["triggers"]:

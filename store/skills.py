@@ -52,6 +52,21 @@ class SkillStore:
                 return s.get("body", "")
         return ""
 
+    def meta(self, name: str) -> Optional[SkillMeta]:
+        for m in self.index():
+            if m.name == name:
+                return m
+        return None
+
+    def index_prompt(self) -> str:
+        """把技能元数据索引渲染成紧凑文本（不含正文，供系统提示渐进披露）。"""
+        lines = []
+        for m in self.index():
+            triggers = ", ".join(m.triggers[:6])
+            desc = (m.description or "").strip().replace("\n", " ")
+            lines.append(f"- {m.name}: {desc}" + (f" [triggers: {triggers}]" if triggers else ""))
+        return "\n".join(lines)
+
     def match(self, text: str) -> Optional[SkillMeta]:
         for m in self.index():
             for t in m.triggers:

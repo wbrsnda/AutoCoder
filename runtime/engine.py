@@ -83,6 +83,7 @@ class AgentEngine:
         self.mem_workspace: Optional[MemoryWorkspace] = None
         self.mem_recorder: Optional[MemoryRecorder] = None
         self.mem_consolidator: Optional[MemoryConsolidator] = None
+        self.tool_registry = None
 
     # ── 生命周期 ──────────────────────────────────────────
     async def start(self) -> None:
@@ -108,6 +109,8 @@ class AgentEngine:
         )
         await session.initialize()
         mcp_tools = await create_mcp_tools(session)
+        from autocoder.core.adapters import build_registry
+        self.tool_registry = build_registry(mcp_tools)
 
         hook_engine = HookEngine()
         hook_engine.load_from_json(_ROOT / "plugins" / "hooks.json")
@@ -122,6 +125,8 @@ class AgentEngine:
 
         audit_logger = AuditLogger(log_dir=self.workspace / ".autocoder" / "audit")
         permission_policy = PermissionPolicy.from_sandbox_mode(self.sandbox)
+        from autocoder.core.snapshot import SnapshotStore
+        self.snapshot_store = SnapshotStore(self.workspace)
 
         architect_llm = ChatOpenAI(
             model=Config.ARCHITECT_MODEL, api_key=Config.LLM_API_KEY,
@@ -155,6 +160,7 @@ class AgentEngine:
             permission_policy=permission_policy,
             event_sink=self._sink,
             verbose=self.verbose,
+            snapshot_store=self.snapshot_store,
         )
 
         lang_config = {"configurable": {"thread_id": "main_session"}}

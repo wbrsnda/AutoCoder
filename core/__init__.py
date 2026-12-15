@@ -17,13 +17,15 @@ from autocoder.core.providers import (
 )
 from autocoder.core.budget import Budget
 from autocoder.core.loop import (
-    LoopPhase, LoopState, LoopPolicy, LoopResult, StepRecord,
+    AgentLoop, LoopPhase, LoopState, LoopPolicy, LoopResult, StepRecord,
 )
+from autocoder.core.sandbox import SandboxExecutor, SandboxViolation
 
 __all__ = [
     "Tool", "ToolResult", "ToolSpec", "ToolContext", "ToolErrorKind", "ToolRegistry",
     "LangChainToolAdapter", "build_registry", "providers_from_config",
     "Completion", "LLMProvider", "FailoverProvider", "LangChainProvider",
     "Budget",
-    "LoopPhase", "LoopState", "LoopPolicy", "LoopResult", "StepRecord",
+    "AgentLoop", "LoopPhase", "LoopState", "LoopPolicy", "LoopResult", "StepRecord",
+    "SandboxExecutor", "SandboxViolation",
 ]

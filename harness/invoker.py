@@ -52,6 +52,7 @@ class ToolInvoker:
         read_summarizer: Optional[Callable[[str, str], str]] = None,
         policy_guard=None,
         approval_callback=None,
+        snapshot_store=None,
     ):
         self.tool_map = tool_map
         self.policy = permission_policy
@@ -59,6 +60,7 @@ class ToolInvoker:
         # CONFIRM 时由 PolicyEngine 内部 await approval_callback 得到用户决定。
         self.policy_guard = policy_guard
         self.approval_callback = approval_callback
+        self.snapshot_store = snapshot_store
         self.hook_engine = hook_engine
         self.file_tracker = file_tracker
         self.audit = audit_logger
@@ -73,6 +75,28 @@ class ToolInvoker:
                 self._schemas[name] = infer_schema_from_langchain_tool(obj)
             except Exception:
                 self._schemas[name] = ToolSchema(name=name, description="", params=[])
+
+    @staticmethod
+    def _snapshot_targets(tool_name: str, args: Dict[str, Any]) -> List[str]:
+        """返回写类工具会改动的工作区相对路径（供自动快照）。"""
+        paths: List[str] = []
+        if tool_name == "mcp_write_files":
+            for item in args.get("files") or []:
+                if isinstance(item, dict) and item.get("file_path"):
+                    paths.append(str(item["file_path"]))
+        elif tool_name == "mcp_move_files":
+            for src in args.get("sources") or []:
+                if src:
+                    paths.append(str(src))
+        elif tool_name in (
+            "mcp_write_file", "mcp_append_file", "mcp_apply_patch",
+            "mcp_delete_file", "mcp_move_file",
+        ):
+            for key in ("file_path", "source"):
+                val = args.get(key)
+                if isinstance(val, str) and val:
+                    paths.append(val)
+        return paths
 
     async def invoke(
         self,
@@ -167,6 +191,17 @@ class ToolInvoker:
                     f"Error: Blocked by hook: {hook_res.block_reason}",
                     blocked=True,
                 )
+
+        # 自动快照：写操作执行前对目标文件打快照（Phase 2 安全回滚）
+        snapshot_targets = self._snapshot_targets(tool_name, args)
+        if snapshot_targets and self.snapshot_store is not None:
+            try:
+                snap_id = self.snapshot_store.snapshot(
+                    snapshot_targets, label=f"auto:{tool_name}"
+                )
+                span.metadata["snapshot_id"] = snap_id
+            except Exception:
+                pass
 
         last_err = ""
         final_status = SpanStatus.ERROR

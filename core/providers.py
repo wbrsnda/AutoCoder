@@ -18,6 +18,7 @@ class Completion:
     output_tokens: int = 0
     model: str = ""
     raw: Any = None
+    tool_calls: List[dict] = field(default_factory=list)
 
 
 @runtime_checkable
@@ -42,6 +43,42 @@ def _extract_usage(raw: Any) -> tuple[int, int]:
     return 0, 0
 
 
+def _extract_tool_calls(raw: Any) -> List[dict]:
+    """从 langchain AIMessage / 任意响应对象提取规范化的 tool_calls。"""
+    calls = getattr(raw, "tool_calls", None)
+    if calls is None and isinstance(raw, dict):
+        calls = raw.get("tool_calls")
+    out: List[dict] = []
+    for i, tc in enumerate(calls or []):
+        if isinstance(tc, dict):
+            name = tc.get("name") or (tc.get("function") or {}).get("name") or ""
+            args = tc.get("args")
+            if args is None:
+                args = (tc.get("function") or {}).get("arguments") or {}
+            if isinstance(args, str):
+                import json as _json
+                try:
+                    args = _json.loads(args)
+                except (ValueError, TypeError):
+                    args = {"raw": args}
+            out.append({
+                "name": str(name),
+                "args": args if isinstance(args, dict) else {"value": args},
+                "id": str(tc.get("id") or f"call_{i}"),
+            })
+        else:
+            name = getattr(tc, "name", "") or ""
+            args = getattr(tc, "args", None)
+            if not isinstance(args, dict):
+                args = {}
+            out.append({
+                "name": str(name),
+                "args": args,
+                "id": str(getattr(tc, "id", "") or f"call_{i}"),
+            })
+    return out
+
+
 class LangChainProvider:
     """适配 langchain ChatOpenAI。"""
 
@@ -58,6 +95,7 @@ class LangChainProvider:
             output_tokens=usage_out,
             model=self.model,
             raw=res,
+            tool_calls=_extract_tool_calls(res),
         )
 
 

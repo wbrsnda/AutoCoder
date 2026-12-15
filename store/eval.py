@@ -63,6 +63,12 @@ class EvalReport:
             "avg_steps": round(sum(steps) / len(steps), 2) if steps else 0,
         }
 
+    def to_dict(self) -> dict:
+        return {
+            "summary": self.summary(),
+            "outcomes": [o.to_dict() for o in self.outcomes],
+        }
+
 
 class EvalRunner:
     def __init__(self, runner_fn: Callable[[EvalCase], Any]):
@@ -100,3 +106,62 @@ class EvalRunner:
         return EvalReport(total=len(outcomes),
                           passed=sum(1 for o in outcomes if o.passed),
                           outcomes=outcomes)
+
+
+def load_cases(path) -> List[EvalCase]:
+    """从 JSON（数组 / {"cases": [...]}）或 JSONL 文件加载评测用例。"""
+    import json
+    from pathlib import Path
+
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    raw: List[Any]
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("[") or stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, list):
+            raw = data
+        elif isinstance(data, dict) and isinstance(data.get("cases"), list):
+            raw = data["cases"]
+        elif isinstance(data, dict) and "task" in data:
+            raw = [data]
+        else:
+            raw = [json.loads(line) for line in stripped.splitlines() if line.strip()]
+    else:
+        raw = [json.loads(line) for line in stripped.splitlines() if line.strip()]
+    cases: List[EvalCase] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict) or not item.get("task"):
+            continue
+        cases.append(EvalCase(
+            id=str(item.get("id") or f"case-{i + 1}"),
+            task=str(item["task"]),
+            expect_success=bool(item.get("expect_success", True)),
+            keywords=[str(k) for k in (item.get("keywords") or [])],
+            metadata=item.get("metadata") if isinstance(item.get("metadata"), dict) else {},
+        ))
+    return cases
+
+
+def make_app_runner(app):
+    """把 AutoCoderApp 适配成 EvalRunner 的 runner_fn。"""
+    async def _runner(case: EvalCase) -> dict:
+        result = await app.run_turn(case.task)
+        return {
+            "status": result.status,
+            "output": result.message or "",
+            "steps": len(result.tool_calls) + 1,
+            "error": result.error,
+        }
+    return _runner
+
+
+__all__ = [
+    "EvalCase", "EvalOutcome", "EvalReport", "EvalRunner",
+    "load_cases", "make_app_runner",
+]

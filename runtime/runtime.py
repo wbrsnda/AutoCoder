@@ -32,16 +32,31 @@ def event_to_dict(ev: Any) -> dict:
 
 
 class AgentRuntime:
-    def __init__(self, engine, registry=None, policy=None, workspace=None,
-                 trace=None):
+    """统一门面。
+
+    两种运行方式：
+    - 传入 `provider`（+ 可选 `registry` / `policy` / `loop_policy`）时，
+      直接驱动通用 `AgentLoop`（不依赖 LangGraph / 双 Agent 状态机）；
+    - 否则包装 `engine`（`stream_turn` 事件流），兼容 CLI / Web 既有引擎。
+    """
+
+    def __init__(self, engine=None, registry=None, policy=None, workspace=None,
+                 trace=None, provider=None, loop_policy=None, tool_ctx=None):
         self.engine = engine
         self.registry = registry
         self.policy = policy
         self.workspace = Path(workspace) if workspace else None
         self.trace = trace
+        self.provider = provider
+        self.loop_policy = loop_policy
+        self.tool_ctx = tool_ctx
 
     async def run_turn(self, prompt: str, thread_id: str = "main_session",
                        on_event=None) -> LoopResult:
+        if self.provider is not None:
+            return await self._run_loop(prompt, thread_id, on_event)
+        if self.engine is None:
+            return LoopResult(status="failed", error="AgentRuntime 未配置 engine 或 provider")
         t0 = time.time()
         status = "completed"
         message = ""
@@ -97,3 +112,25 @@ class AgentRuntime:
             tool_calls=tool_calls, duration_ms=int((time.time() - t0) * 1000),
             trace=trace, error=error,
         )
+
+    async def _run_loop(self, prompt: str, thread_id: str, on_event) -> LoopResult:
+        from autocoder.core.loop import AgentLoop
+
+        def _on_ev(ev: dict) -> None:
+            if self.trace is not None:
+                try:
+                    self.trace.append(thread_id, ev)
+                except Exception:
+                    pass
+            if on_event is not None:
+                try:
+                    on_event(ev)
+                except Exception:
+                    pass
+
+        loop = AgentLoop(
+            self.provider, registry=self.registry, policy=self.policy,
+            loop_policy=self.loop_policy, tool_ctx=self.tool_ctx,
+            on_event=_on_ev,
+        )
+        return await loop.run(prompt, thread_id=thread_id)
