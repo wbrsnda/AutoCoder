@@ -2,10 +2,31 @@
 # AutoCoder 统一启动器（macOS / Linux / Git Bash / WSL）
 #
 # 用法：把 bin/ 加入 PATH，之后在任意目录执行 `autocoder` 即可唤起交互。
-# 关键点：从脚本自身位置反推项目根，不依赖当前工作目录。
+# 关键点：
+# - 从脚本自身位置反推项目根，不依赖当前工作目录
+# - 支持通过符号链接启动（macOS 常见：ln -s .../bin/autocoder /usr/local/bin/autocoder）
+# - macOS 上自动查找 Homebrew / python.org 安装的 Python
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+resolve_path() {
+    _p=$1
+    while [ -L "$_p" ]; do
+        _d=$(CDPATH= cd -- "$(dirname -- "$_p")" && pwd)
+        _l=$(readlink "$_p") || break
+        case "$_l" in
+            /*) _p=$_l ;;
+            *)  _p="$_d/$_l" ;;
+        esac
+    done
+    printf '%s\n' "$_p"
+}
+
+case "$0" in
+    */*) SCRIPT_PATH=$0 ;;
+    *)   SCRIPT_PATH=$(command -v "$0" 2>/dev/null || printf '%s' "$0") ;;
+esac
+SCRIPT_PATH=$(resolve_path "$SCRIPT_PATH")
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 
 if [ -n "${AUTOCODER_HOME:-}" ]; then
@@ -13,14 +34,31 @@ if [ -n "${AUTOCODER_HOME:-}" ]; then
 fi
 export AUTOCODER_HOME="$ROOT"
 
-if [ -x "$ROOT/.venv/bin/python" ]; then
-    PY="$ROOT/.venv/bin/python"
-elif [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
-    PY="$ROOT/.venv/Scripts/python.exe"
-elif [ -n "${PYTHON:-}" ]; then
-    PY="$PYTHON"
-else
-    PY="python3"
+find_python() {
+    for cand in \
+        "$ROOT/.venv/bin/python" \
+        "$ROOT/.venv/bin/python3" \
+        "$ROOT/.venv/Scripts/python.exe" \
+        "${PYTHON:-}" \
+        "$(command -v python3 2>/dev/null || true)" \
+        "$(command -v python 2>/dev/null || true)" \
+        /opt/homebrew/bin/python3 \
+        /usr/local/bin/python3 \
+        /Library/Frameworks/Python.framework/Versions/Current/bin/python3
+    do
+        [ -n "$cand" ] || continue
+        if [ -x "$cand" ] && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! PY=$(find_python); then
+    echo "autocoder: 未找到可用的 Python 3.11+（建议在项目根目录创建 .venv）" >&2
+    echo "  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt" >&2
+    exit 127
 fi
 
 # 保证管道/重定向场景下的 UTF-8 输出

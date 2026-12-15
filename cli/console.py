@@ -54,6 +54,11 @@ _EMOJI_FALLBACK: dict[str, str] = {
     "🧑": "You", "😀": "",
 }
 
+# 兜底：不在映射表里的 emoji / 变体选择符 / 零宽连接符，统一降级为 [*] 或移除。
+_EMOJI_FALLBACK_RE = re.compile(
+    "[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0000FE0F\U0000200D]"
+)
+
 
 def _enable_windows_vt() -> bool:
     """尝试开启 Windows 控制台的 VT(ANSI) 解析；失败时回退到 colorama。"""
@@ -238,6 +243,7 @@ class Console:
             for emoji, fallback in _EMOJI_FALLBACK.items():
                 if emoji in text:
                     text = text.replace(emoji, fallback)
+            text = _EMOJI_FALLBACK_RE.sub("[*]", text)
         return text
 
     def style(self, text: str, *styles: str) -> str:

@@ -346,7 +346,7 @@ class CliAgentEngine:
             })
 
     @staticmethod
-    def _tool_event(turn_id: str, record) -> CliEvent:
+    def _tool_event(turn_id: str, record, index: int = 0) -> CliEvent:
         return CliEvent.of(
             EV_TOOL_FINISHED, turn_id,
             tool_name=getattr(record, "tool_name", ""),
@@ -355,6 +355,7 @@ class CliAgentEngine:
             args=getattr(record, "tool_args", {}) or {},
             content=str(getattr(record, "content",
                                 getattr(record, "output", "")) or "")[:2000],
+            index=index,
         )
 
     # ── 核心：一次对话 → 事件流 ─────────────────────────────
@@ -388,7 +389,7 @@ class CliAgentEngine:
             while cursor < len(self.file_tracker._tool_history):
                 record = self.file_tracker._tool_history[cursor]
                 cursor += 1
-                yield self._tool_event(ctx.turn_id, record)
+                yield self._tool_event(ctx.turn_id, record, cursor - before_tool_count - 1)
 
             if ctx.status in (TurnStatus.INTERRUPTED, TurnStatus.ABORTED):
                 break
@@ -415,7 +416,7 @@ class CliAgentEngine:
         while cursor < len(self.file_tracker._tool_history):
             record = self.file_tracker._tool_history[cursor]
             cursor += 1
-            yield self._tool_event(ctx.turn_id, record)
+            yield self._tool_event(ctx.turn_id, record, cursor - before_tool_count - 1)
 
         active = self._scheduler._active
         if active is not None:

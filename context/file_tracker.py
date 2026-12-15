@@ -80,6 +80,8 @@ class ToolCallRecord:
     result_preview: str
     timestamp: float = field(default_factory=time.time)
     success: bool = True
+    tool_args: dict = field(default_factory=dict)
+    content: str = ""
 
 
 class FileTracker:
@@ -224,6 +226,7 @@ class FileTracker:
         tool_args: dict,
         result_preview: str = "",
         success: bool = True,
+        content: str = "",
     ) -> None:
         """记录工具调用"""
         args_hash = self._hash_tool_args(tool_name, tool_args)
@@ -232,6 +235,8 @@ class FileTracker:
             args_hash=args_hash,
             result_preview=result_preview[:200],
             success=success,
+            tool_args=dict(tool_args or {}),
+            content=(content or result_preview)[:4000],
         ))
 
     def is_duplicate_call(self, tool_name: str, tool_args: dict) -> bool:

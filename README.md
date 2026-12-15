@@ -64,6 +64,7 @@ cp .env.example .env
 
 # 3. 运行（任选其一，不再要求必须在仓库根目录）
 ./bin/autocoder                          # macOS / Linux / Git Bash / WSL
+./bin/autocoder.command                  # macOS Finder 双击启动（.command）
 bin\autocoder.cmd                        # Windows cmd.exe
 bin\autocoder.ps1                        # PowerShell
 .venv/bin/python -m autocoder.cli        # 直接用模块入口
@@ -72,6 +73,8 @@ bin\autocoder.ps1                        # PowerShell
 
 > 把 `bin/` 目录加入 `PATH` 后，在**任意目录**执行 `autocoder` 即可唤起交互。
 > 启动器从自身位置反推项目根，工作区默认锚定项目根，不再随 CWD 漂移。
+> macOS 上支持 `ln -s .../bin/autocoder /usr/local/bin/autocoder` 符号链接启动，
+> 并会自动查找 `.venv`、Homebrew（`/opt/homebrew/bin`）和 python.org 的 Python 3.11+。
 > 源码平铺在仓库根目录，统一以 `autocoder.*` 导入；`autocoder/__init__.py`
 > 会把包搜索路径指回根目录，无需再复制一层源码。
 
@@ -196,7 +199,7 @@ autocoder --eval cases.json
 
 | 终端 | 唤起方式 | 说明 |
 |------|----------|------|
-| macOS / Linux TTY | `./bin/autocoder` | `prompt_toolkit` 提供输入历史、行编辑 |
+| macOS / Linux TTY | `./bin/autocoder` 或双击 `autocoder.command` | `prompt_toolkit` 提供输入历史、行编辑；支持符号链接 / Homebrew Python |
 | Windows Terminal / PowerShell | `bin\autocoder.ps1` 或 `.cmd` | 自动开启 VT / ConPTY 颜色 |
 | 传统 `cmd.exe` | `bin\autocoder.cmd` | 自动降级：朴素 `input()`、emoji→ASCII 标记、ANSI 剥离、UTF-8 安全写入 |
 | IDE 集成终端 / CI 管道 | `autocoder -p ...` | 非 TTY 自动进入 headless，不依赖控制序列 |
@@ -222,6 +225,7 @@ autocoder --eval cases.json
 ```bash
 # 生产模式：构建前端 + FastAPI 单端口（8000）同时托管 UI 与 API
 ./bin/autocoder-web
+./bin/autocoder-web --open       # 启动后自动打开浏览器（macOS/Linux）
 bin\autocoder-web.cmd            # Windows
 PORT=9000 ./bin/autocoder-web    # 自定义端口
 

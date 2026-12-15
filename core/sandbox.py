@@ -88,13 +88,18 @@ class SandboxExecutor:
         else:
             argv = ["/bin/sh", "-c", command]
         try:
+            # 只透传运行命令必需的环境变量；macOS 额外需要 TMPDIR/USER/LOGNAME，
+            # 以及 UTF-8 locale 变量（LC_ALL/LC_CTYPE），否则部分工具行为异常。
+            allowed_env = (
+                "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE",
+                "TERM", "TMPDIR", "USER", "LOGNAME", "SHELL",
+            )
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=str(self.workspace),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env={k: v for k, v in os.environ.items()
-                     if k in ("PATH", "HOME", "LANG", "TERM")},
+                env={k: v for k, v in os.environ.items() if k in allowed_env},
             )
             out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:

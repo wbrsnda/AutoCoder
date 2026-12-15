@@ -33,6 +33,7 @@ export const api = {
   renameSession: (id, title) =>
     req(`/sessions/${id}/title`, { method: 'POST', body: JSON.stringify({ content: title }) }),
   state: (sid) => req(sid ? `/state?sid=${sid}` : '/state'),
+  messages: (sid) => req(`/sessions/${sid}/messages`),
   listFiles: (sid, path = '.') => req(`/files?sid=${sid}&path=${encodeURIComponent(path)}`),
   readFile: (sid, path) => req(`/file?sid=${sid}&path=${encodeURIComponent(path)}`),
   memories: (sid, path = '') => req(`/memories?sid=${sid}&path=${encodeURIComponent(path)}`),
@@ -50,11 +51,12 @@ export const EVENT_TYPES = [
   'phase_changed', 'agent_message', 'stream_delta',
   'tool_call_started', 'tool_call_finished', 'permission_request',
   'token_update', 'context_update', 'memory_update', 'status', 'status_update',
+  'session_title',
 ]
 
 // 建立 SSE 连接，按事件类型分发到 onEvent(type, data)
-export function connectEvents(sid, onEvent) {
-  const es = new EventSource(`${BASE}/sessions/${sid}/events`)
+export function connectEvents(sid, onEvent, { replay = true } = {}) {
+  const es = new EventSource(`${BASE}/sessions/${sid}/events${replay ? '' : '?replay=0'}`)
   for (const t of EVENT_TYPES) {
     es.addEventListener(t, (e) => {
       let data = {}

@@ -36,6 +36,42 @@ class TurnRecord:
 
 
 @dataclass
+class MessageRecord:
+    """会话中的一条消息（用户 / 助手 / 工具 / 系统），按时间顺序保存。"""
+
+    role: str
+    content: str = ""
+    ts: float = field(default_factory=time.time)
+    turn_id: str = ""
+    name: str = ""
+    args: dict = field(default_factory=dict)
+    success: bool = True
+    blocked: bool = False
+    duration_ms: float = 0.0
+    error: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "MessageRecord":
+        if not isinstance(data, dict):
+            return cls(role="system", content=str(data))
+        return cls(
+            role=str(data.get("role") or "system"),
+            content=str(data.get("content") or ""),
+            ts=float(data.get("ts", time.time())),
+            turn_id=str(data.get("turn_id") or ""),
+            name=str(data.get("name") or ""),
+            args=data.get("args") if isinstance(data.get("args"), dict) else {},
+            success=bool(data.get("success", True)),
+            blocked=bool(data.get("blocked", False)),
+            duration_ms=float(data.get("duration_ms", 0.0) or 0.0),
+            error=str(data.get("error") or ""),
+        )
+
+
+@dataclass
 class SessionRecord:
     id: str
     workspace: str
@@ -43,6 +79,8 @@ class SessionRecord:
     updated_at: float
     model: str
     turns: list[TurnRecord] = field(default_factory=list)
+    messages: list[MessageRecord] = field(default_factory=list)
+    title: str = ""
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -50,7 +88,18 @@ class SessionRecord:
 
     @classmethod
     def from_dict(cls, data: dict) -> "SessionRecord":
-        turns = [TurnRecord(**t) for t in data.get("turns", [])]
+        turns = [TurnRecord(**t) for t in data.get("turns", []) if isinstance(t, dict)]
+        raw_messages = data.get("messages")
+        if isinstance(raw_messages, list):
+            messages = [MessageRecord.from_dict(m) for m in raw_messages]
+        else:
+            # 兼容旧版只有 turns 的会话文件：还原为用户/助手两条消息
+            messages = []
+            for t in turns:
+                if t.prompt:
+                    messages.append(MessageRecord(role="user", content=t.prompt, ts=t.ts))
+                if t.response:
+                    messages.append(MessageRecord(role="architect", content=t.response, ts=t.ts))
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:12]),
             workspace=str(data.get("workspace", "")),
@@ -58,6 +107,8 @@ class SessionRecord:
             updated_at=float(data.get("updated_at", time.time())),
             model=str(data.get("model", "")),
             turns=turns,
+            messages=messages,
+            title=str(data.get("title") or ""),
         )
 
 
@@ -103,7 +154,8 @@ class SessionStore:
         except Exception:
             return None
 
-    def create(self, workspace: Path, model: str, session_id: Optional[str] = None) -> SessionRecord:
+    def create(self, workspace: Path, model: str, session_id: Optional[str] = None,
+               title: str = "") -> SessionRecord:
         now = time.time()
         record = SessionRecord(
             id=normalize_session_id(session_id or uuid.uuid4().hex[:12]),
@@ -111,6 +163,7 @@ class SessionStore:
             created_at=now,
             updated_at=now,
             model=model,
+            title=title,
         )
         if self.enabled:
             self.save(workspace, record)
@@ -144,10 +197,67 @@ class SessionStore:
         record.updated_at = time.time()
         self.save(workspace, record)
 
+    def append_message(
+        self,
+        workspace: Path,
+        record: SessionRecord,
+        role: str,
+        content: str = "",
+        *,
+        ts: Optional[float] = None,
+        turn_id: str = "",
+        name: str = "",
+        args: Optional[dict] = None,
+        success: bool = True,
+        blocked: bool = False,
+        duration_ms: float = 0.0,
+        error: str = "",
+        max_messages: int = 2000,
+    ) -> MessageRecord:
+        """追加一条会话消息并立即落盘（崩溃/中断也不丢已发生的对话）。"""
+        message = MessageRecord(
+            role=role,
+            content=content or "",
+            ts=ts if ts is not None else time.time(),
+            turn_id=turn_id,
+            name=name,
+            args=dict(args or {}),
+            success=bool(success),
+            blocked=bool(blocked),
+            duration_ms=float(duration_ms or 0.0),
+            error=error or "",
+        )
+        record.messages.append(message)
+        if len(record.messages) > max_messages:
+            record.messages = record.messages[-max_messages:]
+        record.updated_at = time.time()
+        self.save(workspace, record)
+        return message
+
+    def update_title(self, workspace: Path, session_id: str, title: str) -> None:
+        record = self.get(workspace, session_id)
+        if record is None:
+            return
+        record.title = title
+        record.updated_at = time.time()
+        self.save(workspace, record)
+
+    def delete(self, workspace: Path, session_id: str) -> bool:
+        if not self.enabled:
+            return False
+        path = self._path(workspace, session_id)
+        try:
+            if path.is_file():
+                path.unlink()
+                return True
+        except OSError:
+            pass
+        return False
+
     @staticmethod
     def build_recap(record: SessionRecord, *, max_turns: int = 3, max_chars: int = 4000) -> str:
         """把历史对话压缩成注入首轮的上下文，避免把整段历史塞进窗口。"""
-        if not record.turns:
+        if not record.turns and not record.messages:
             return ""
         lines = [
             "[SESSION CONTEXT] This session was resumed. ",
@@ -155,11 +265,24 @@ class SessionStore:
             "Treat it as background, not as a new user request.",
             "",
         ]
-        for turn in record.turns[-max_turns:]:
-            lines.append(f"User: {turn.prompt[:600]}")
-            lines.append(f"Assistant: {turn.response[:1000]}")
+        if record.turns:
+            for turn in record.turns[-max_turns:]:
+                lines.append(f"User: {turn.prompt[:600]}")
+                lines.append(f"Assistant: {turn.response[:1000]}")
+                lines.append("")
+        else:
+            # 只有消息日志（如从 Web 会话恢复）时，取最近若干条对话
+            convo = [m for m in record.messages
+                     if m.role in ("user", "architect", "coder", "coder_report")
+                     and m.content.strip()]
+            for m in convo[-max_turns * 2:]:
+                speaker = "User" if m.role == "user" else "Assistant"
+                lines.append(f"{speaker}: {m.content[:800]}")
             lines.append("")
         return "\n".join(lines)[:max_chars]
 
 
-__all__ = ["SessionStore", "SessionRecord", "TurnRecord", "normalize_session_id"]
+__all__ = [
+    "SessionStore", "SessionRecord", "TurnRecord", "MessageRecord",
+    "normalize_session_id",
+]

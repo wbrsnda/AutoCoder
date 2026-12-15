@@ -357,6 +357,7 @@ class ToolInvoker:
             args,
             result_preview=result[:200],
             success=success,
+            content=result[:4000],
         )
 
         if not success:

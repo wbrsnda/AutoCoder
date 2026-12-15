@@ -42,12 +42,21 @@ async def _drive(opts: Options, console: Console, caps: TerminalCapabilities) ->
 
     approval_cb = make_cli_approval_callback(console, opts)
     policy = default_policy_engine(approval_callback=approval_cb)
-    async with AutoCoderApp(opts, console, caps, policy_guard=policy,
-                            approval_callback=approval_cb) as app:
-        if opts.is_headless:
-            return await run_headless(app, console, opts)
-        reader = InputReader(console, caps, opts)
-        return await InteractiveSession(app, console, reader, opts).run()
+
+    if opts.is_headless:
+        # 引擎启动期的 print()（Hook / Sandbox / Memory 等）也必须走 stderr，
+        # 否则 stdout 的结构化结果（text/json/stream-json）会被进度日志污染。
+        with console.progress_to_stderr():
+            async with AutoCoderApp(opts, console, caps, policy_guard=policy,
+                                    approval_callback=approval_cb) as app:
+                return await run_headless(app, console, opts)
+
+    # 交互模式：启动期输出同样经过终端能力降级（传统 cmd 控制台不输出 emoji/ANSI）
+    with console.sanitize_stdout():
+        async with AutoCoderApp(opts, console, caps, policy_guard=policy,
+                                approval_callback=approval_cb) as app:
+            reader = InputReader(console, caps, opts)
+            return await InteractiveSession(app, console, reader, opts).run()
 
 
 def _print_version(console: Console) -> int:

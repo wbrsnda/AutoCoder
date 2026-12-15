@@ -203,6 +203,28 @@ class AutoCoderApp:
         last_architect = ""
         completion_summary = ""
         tool_calls: list[dict] = []
+        user_logged = False
+        assistant_logged = False
+
+        def _persist(role: str, content: str = "", **kw) -> None:
+            """把一条消息追加到会话日志并立即落盘（每条对话都保存）。"""
+            if (self.session_record is None
+                    or self.options.no_session_persistence
+                    or not self.session_store.enabled):
+                return
+            try:
+                self.session_store.append_message(
+                    self.workspace, self.session_record, role, content,
+                    turn_id=kw.pop("turn_id", result.turn_id), **kw,
+                )
+            except Exception:
+                pass
+
+        def _log_user() -> None:
+            nonlocal user_logged
+            if not user_logged:
+                _persist("user", prompt, ts=started, turn_id=result.turn_id)
+                user_logged = True
 
         try:
             async for event in self.engine.stream_turn(prompt, thread_id=self.thread_id):
@@ -215,30 +237,48 @@ class AutoCoderApp:
                 result.turn_id = getattr(event, "turn_id", "") or result.turn_id
                 payload = getattr(event, "payload", {}) or {}
                 etype = getattr(event, "type", "")
+                _log_user()
 
-                if etype == EV_AGENT_MESSAGE and payload.get("role") == "architect":
+                if etype == EV_AGENT_MESSAGE:
+                    role = str(payload.get("role") or "architect")
                     content = str(payload.get("content") or "").strip()
-                    if content:
+                    if role == "architect" and content:
                         last_architect = content
-                elif etype == EV_AGENT_MESSAGE and payload.get("role") == "system":
-                    text = str(payload.get("content") or "")
-                    if "预算耗尽" in text or "budget" in text.lower():
-                        result.limit_exceeded = True
+                    if role == "system":
+                        text = str(payload.get("content") or "")
+                        if "预算耗尽" in text or "budget" in text.lower():
+                            result.limit_exceeded = True
+                    if content:
+                        _persist(role, content)
+                        if role in ("architect", "coder", "coder_report"):
+                            assistant_logged = True
                 elif etype == EV_TOOL_FINISHED:
                     tool_calls.append({
                         "tool_name": payload.get("tool_name", ""),
                         "success": bool(payload.get("success", True)),
                         "blocked": bool(payload.get("blocked", False)),
                     })
+                    _persist(
+                        "tool",
+                        str(payload.get("content") or ""),
+                        name=str(payload.get("tool_name") or ""),
+                        args=payload.get("args") if isinstance(payload.get("args"), dict) else {},
+                        success=bool(payload.get("success", True)),
+                        blocked=bool(payload.get("blocked", False)),
+                        duration_ms=float(payload.get("duration_ms") or 0.0),
+                        error=str(payload.get("error") or ""),
+                    )
                 elif etype == EV_TURN_COMPLETED:
                     result.status = "completed"
                     completion_summary = str(payload.get("summary") or "")
                 elif etype == EV_TURN_ABORTED:
                     result.status = "interrupted"
                     result.error = str(payload.get("reason") or "interrupted")
+                    _persist("system", f"已中断：{result.error}")
                 elif etype == EV_ERROR:
                     result.status = "failed"
                     result.error = str(payload.get("message") or "unknown error")
+                    _persist("system", f"错误：{result.error}")
         except KeyboardInterrupt:
             await self.abort()
             result.status = "interrupted"
@@ -246,9 +286,14 @@ class AutoCoderApp:
         except Exception as exc:
             result.status = "failed"
             result.error = f"{type(exc).__name__}: {exc}"
+            _persist("system", f"错误：{result.error}")
+
+        _log_user()
 
         # graph 的 turn_completed 事件会截断 summary，优先取完整的 architect 消息
         result.message = last_architect or completion_summary or ""
+        if result.message and not assistant_logged:
+            _persist("architect", result.message)
         result.tool_calls = tool_calls
         result.duration_ms = int((time.time() - started) * 1000)
         try:
@@ -266,6 +311,12 @@ class AutoCoderApp:
     @property
     def history(self) -> list[str]:
         return list(self._history)
+
+    def session_messages(self) -> list[dict]:
+        """当前会话的全部消息（按时间顺序，供 Web / 导出消费）。"""
+        if self.session_record is None:
+            return []
+        return [m.to_dict() for m in self.session_record.messages]
 
     def status(self) -> dict:
         from autocoder.utils.config import Config

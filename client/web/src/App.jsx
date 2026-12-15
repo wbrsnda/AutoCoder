@@ -6,6 +6,30 @@ import StatusPanel from './StatusPanel'
 let seq = 0
 const nid = () => ++seq
 
+// 把后端持久化的消息记录转换为前端渲染节点（历史回放）
+function nodesFromMessages(messages) {
+  const out = []
+  for (const m of messages || []) {
+    if (m.role === 'user') {
+      out.push({ kind: 'divider', key: `d-${nid()}`, text: '新任务' })
+      out.push({ kind: 'msg', key: `m-${nid()}`, role: 'user', content: m.content || '', ts: m.ts })
+    } else if (m.role === 'tool') {
+      const status = m.success ? 'ok' : (m.blocked ? 'blocked' : 'error')
+      out.push({
+        kind: 'tool', key: `t-${nid()}`, name: m.name || 'tool',
+        args: m.args || {}, status, content: m.content || '',
+        duration: m.duration_ms || 0, error: m.error || '', ts: m.ts,
+      })
+    } else {
+      out.push({
+        kind: 'msg', key: `m-${nid()}`, role: m.role || 'system',
+        content: m.content || '', ts: m.ts,
+      })
+    }
+  }
+  return out
+}
+
 const PHASES = [
   { key: 'architecture', label: '规划' },
   { key: 'delegation', label: '委派' },
@@ -24,8 +48,11 @@ export default function App() {
   const [error, setError] = useState('')
   const [permission, setPermission] = useState(null)
   const [ready, setReady] = useState(false)
+  const [editingId, setEditingId] = useState(null)
+  const [editTitle, setEditTitle] = useState('')
   const closeRef = useRef(null)
   const inputRef = useRef(null)
+  const cancelEditRef = useRef(false)
 
   // ── 事件处理 ──────────────────────────────────────
   const handleEvent = useCallback((type, data) => {
@@ -37,7 +64,16 @@ export default function App() {
       case 'turn_started':
         setRunning(true)
         setPhase('architecture')
-        setNodes([{ kind: 'divider', key: nid(), text: '新任务' }])
+        setNodes((prev) => {
+          const added = [{ kind: 'divider', key: `d-${nid()}`, text: '新任务' }]
+          if (p.user_input) {
+            added.push({
+              kind: 'msg', key: `m-${nid()}`, role: 'user',
+              content: p.user_input, ts: data.ts,
+            })
+          }
+          return [...prev, ...added]
+        })
         break
       case 'phase_changed':
         setPhase(p.phase || 'idle')
@@ -49,7 +85,8 @@ export default function App() {
         }])
         break
       case 'tool_call_started': {
-        const key = `tool-${data.turn_id}-${p.index}`
+        const hasIndex = p.index != null
+        const key = hasIndex ? `tool-${data.turn_id}-${p.index}` : `tool-${nid()}`
         setNodes((prev) => {
           if (prev.some((n) => n.key === key)) return prev
           return [...prev, {
@@ -60,10 +97,11 @@ export default function App() {
         break
       }
       case 'tool_call_finished': {
-        const key = `tool-${data.turn_id}-${p.index}`
+        const hasIndex = p.index != null
+        const key = hasIndex ? `tool-${data.turn_id}-${p.index}` : `tool-${nid()}`
         const status = p.success ? 'ok' : (p.blocked ? 'blocked' : 'error')
         setNodes((prev) => {
-          const exists = prev.some((n) => n.key === key)
+          const exists = hasIndex && prev.some((n) => n.key === key)
           const next = {
             kind: 'tool', key, name: p.tool_name, args: p.args, status,
             content: p.content, duration: p.duration_ms, error: p.error, ts: data.ts,
@@ -85,6 +123,13 @@ export default function App() {
         setNodes((prev) => [...prev, {
           kind: 'msg', key: nid(), role: 'system', content: `🧠 ${p.message}`, ts: data.ts,
         }])
+        break
+      case 'session_title':
+        if (p.session_id && p.title) {
+          setSessions((prev) => prev.map((s) => (
+            s.id === p.session_id ? { ...s, title: p.title } : s
+          )))
+        }
         break
       case 'permission_request':
         setPermission({
@@ -115,14 +160,28 @@ export default function App() {
   }, [])
 
   // ── 会话选择 / 连接 ───────────────────────────────
+  const selectToken = useRef(0)
   const selectSession = useCallback((id) => {
     if (closeRef.current) closeRef.current()
+    const token = ++selectToken.current
     setSid(id)
     setNodes([])
     setPhase('idle')
     setReady(false)
     setSnapshot(null)
-    closeRef.current = connectEvents(id, handleEvent)
+    setRunning(false)
+    ;(async () => {
+      try {
+        const res = await api.messages(id)
+        if (token !== selectToken.current) return
+        setNodes(nodesFromMessages(res.messages || []))
+      } catch {
+        /* ignore */
+      }
+      if (token !== selectToken.current) return
+      // 历史消息已由 REST 加载，SSE 只订阅实时事件，避免重复
+      closeRef.current = connectEvents(id, handleEvent, { replay: false })
+    })()
   }, [handleEvent])
 
   useEffect(() => {
@@ -180,10 +239,39 @@ export default function App() {
     setInput('')
     setRunning(true)
     try {
-      await api.sendMessage(sid, text)
+      const res = await api.sendMessage(sid, text)
+      if (res && res.title) {
+        setSessions((prev) => prev.map((s) => (
+          s.id === sid ? { ...s, title: res.title } : s
+        )))
+      }
     } catch (e) {
       setError(e.message)
       setRunning(false)
+    }
+  }
+
+  // ── 会话标题编辑 ──────────────────────────────────
+  const startEdit = (e, session) => {
+    e.stopPropagation()
+    cancelEditRef.current = false
+    setEditingId(session.id)
+    setEditTitle(session.title || '')
+  }
+
+  const commitEdit = async (id) => {
+    if (cancelEditRef.current) {
+      cancelEditRef.current = false
+      return
+    }
+    const title = editTitle.trim()
+    setEditingId(null)
+    if (!title) return
+    setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, title } : s)))
+    try {
+      await api.renameSession(id, title)
+    } catch (e) {
+      setError(e.message)
     }
   }
 
@@ -238,7 +326,38 @@ export default function App() {
               onClick={() => selectSession(s.id)}
             >
               <span className="dot" />
-              <span className="title">{s.title}</span>
+              {editingId === s.id ? (
+                <input
+                  className="title-edit"
+                  value={editTitle}
+                  autoFocus
+                  maxLength={60}
+                  onClick={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  onBlur={() => commitEdit(s.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      e.currentTarget.blur()
+                    } else if (e.key === 'Escape') {
+                      cancelEditRef.current = true
+                      setEditingId(null)
+                    }
+                  }}
+                />
+              ) : (
+                <span
+                  className="title"
+                  title={`${s.title}（双击编辑）`}
+                  onDoubleClick={(e) => startEdit(e, s)}
+                >{s.title}</span>
+              )}
+              <span
+                className="edit"
+                onClick={(e) => startEdit(e, s)}
+                title="编辑会话名称"
+              >✎</span>
               <span
                 className="del"
                 onClick={(e) => { e.stopPropagation(); removeSession(s.id) }}

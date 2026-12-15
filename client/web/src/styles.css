@@ -97,6 +97,14 @@ body {
 .session-item .del { opacity: 0; color: var(--text-faint); font-size: 14px; padding: 0 3px; }
 .session-item:hover .del { opacity: 1; }
 .session-item .del:hover { color: var(--danger); }
+.session-item .edit { opacity: 0; color: var(--text-faint); font-size: 12px; padding: 0 3px; }
+.session-item:hover .edit { opacity: 1; }
+.session-item .edit:hover { color: var(--accent); }
+.session-item .title-edit {
+  flex: 1; min-width: 0; background: var(--bg); color: var(--text);
+  border: 1px solid var(--accent-dim); border-radius: 5px;
+  padding: 2px 6px; font-size: 12.5px; outline: none;
+}
 
 .side-foot { padding: 12px; border-top: 1px solid var(--border-soft); font-size: 11px; color: var(--text-faint); line-height: 1.7; }
 .side-foot kbd { font-family: var(--mono); background: var(--panel-2); padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); }

@@ -12,9 +12,28 @@
 # 选项：
 #   --no-build   跳过前端构建（使用已有 dist）
 #   --reload     开发模式：后端热重载（前端请另开 `npm run dev`）
+#   --open       启动后在 macOS/Linux 上自动打开浏览器
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+resolve_path() {
+    _p=$1
+    while [ -L "$_p" ]; do
+        _d=$(CDPATH= cd -- "$(dirname -- "$_p")" && pwd)
+        _l=$(readlink "$_p") || break
+        case "$_l" in
+            /*) _p=$_l ;;
+            *)  _p="$_d/$_l" ;;
+        esac
+    done
+    printf '%s\n' "$_p"
+}
+
+case "$0" in
+    */*) SCRIPT_PATH=$0 ;;
+    *)   SCRIPT_PATH=$(command -v "$0" 2>/dev/null || printf '%s' "$0") ;;
+esac
+SCRIPT_PATH=$(resolve_path "$SCRIPT_PATH")
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 if [ -n "${AUTOCODER_HOME:-}" ]; then
     ROOT="$AUTOCODER_HOME"
@@ -23,34 +42,62 @@ export AUTOCODER_HOME="$ROOT"
 export PYTHONUTF8=1
 export PYTHONIOENCODING="${PYTHONIOENCODING:-utf-8:replace}"
 
-if [ -x "$ROOT/.venv/bin/python" ]; then
-    PY="$ROOT/.venv/bin/python"
-elif [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
-    PY="$ROOT/.venv/Scripts/python.exe"
-elif [ -n "${PYTHON:-}" ]; then
-    PY="$PYTHON"
-else
-    PY="python3"
+find_python() {
+    for cand in \
+        "$ROOT/.venv/bin/python" \
+        "$ROOT/.venv/bin/python3" \
+        "$ROOT/.venv/Scripts/python.exe" \
+        "${PYTHON:-}" \
+        "$(command -v python3 2>/dev/null || true)" \
+        "$(command -v python 2>/dev/null || true)" \
+        /opt/homebrew/bin/python3 \
+        /usr/local/bin/python3 \
+        /Library/Frameworks/Python.framework/Versions/Current/bin/python3
+    do
+        [ -n "$cand" ] || continue
+        if [ -x "$cand" ] && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! PY=$(find_python); then
+    echo "autocoder-web: 未找到可用的 Python 3.11+（建议在项目根目录创建 .venv）" >&2
+    exit 127
 fi
 
 cd "$ROOT"
 
 BUILD=1
 RELOAD=""
+OPEN_BROWSER=0
 for arg in "$@"; do
     case "$arg" in
         --no-build) BUILD=0 ;;
         --reload)   RELOAD="--reload" ;;
+        --open)     OPEN_BROWSER=1 ;;
     esac
 done
 
 if [ "$BUILD" = "1" ] && [ -f "$ROOT/client/web/package.json" ]; then
-    echo "🔨 构建前端…"
-    (cd "$ROOT/client/web" && npm run build) || echo "⚠️  前端构建失败，改用已有 dist"
+    echo "[build] 构建前端…"
+    (cd "$ROOT/client/web" && npm run build) || echo "[warn] 前端构建失败，改用已有 dist"
 fi
 
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 
-echo "🌐 AutoCoder Web: http://localhost:${PORT}"
+echo "[web] AutoCoder Web: http://localhost:${PORT}"
+if [ "$OPEN_BROWSER" = "1" ]; then
+    (
+        sleep 1
+        if command -v open >/dev/null 2>&1; then
+            open "http://localhost:${PORT}"
+        elif command -v xdg-open >/dev/null 2>&1; then
+            xdg-open "http://localhost:${PORT}"
+        fi
+    ) >/dev/null 2>&1 &
+fi
 exec "$PY" -m uvicorn client.server.app:app --host "$HOST" --port "$PORT" $RELOAD
